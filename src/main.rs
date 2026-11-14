@@ -113,6 +113,13 @@ fn main() -> ExitCode {
             }
         },
         Cmd::Quota => run_quota(),
+        Cmd::Guard { format } => {
+            let fmt = match format {
+                GuardFormat::Claude => "claude",
+                GuardFormat::Agy => "agy",
+            };
+            ExitCode::from(relay::guard::run(fmt) as u8)
+        }
         Cmd::Statusline { chain } => {
             run_statusline(chain.as_deref());
             ExitCode::SUCCESS
