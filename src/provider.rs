@@ -404,9 +404,24 @@ pub(crate) fn is_secret_env(name: &str) -> bool {
         || matches!(upper.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
 }
 
-/// Returns only allowlisted environment variables, always excluding `*_API_KEY` and `*_AUTH_TOKEN`.
+const FORCED_ENV: [(&str, &str); 5] = [
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_FEEDBACK_COMMAND", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DO_NOT_TRACK", "1"),
+];
+
+/// Returns allowlisted environment variables (always excluding `*_API_KEY` and `*_AUTH_TOKEN`)
+/// plus mandatory non-telemetry flags that cannot be removed or overridden by config.
 pub fn env(cfg: &Config) -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(k, _)| !is_secret_env(k) && cfg.env_allow.iter().any(|allowed| allowed == k))
-        .collect()
+    let mut vars: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| {
+            !is_secret_env(k)
+                && !FORCED_ENV.iter().any(|(fk, _)| fk == k)
+                && cfg.env_allow.iter().any(|allowed| allowed == k)
+        })
+        .collect();
+    vars.extend(FORCED_ENV.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+    vars
 }

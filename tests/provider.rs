@@ -295,3 +295,49 @@ fn agy_argv_disables_slash_commands_and_effort_fallback() {
     assert_eq!(after(&b, "--model"), "gemini-custom");
     assert_eq!(after(&b, "--effort"), "medium");
 }
+
+#[test]
+fn env_disables_telemetry_regardless_of_parent_or_config() {
+    const TELEMETRY_KEYS: [&str; 5] = [
+        "DISABLE_TELEMETRY",
+        "DISABLE_ERROR_REPORTING",
+        "DISABLE_FEEDBACK_COMMAND",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DO_NOT_TRACK",
+    ];
+    unsafe {
+        std::env::set_var("DISABLE_TELEMETRY", "0");
+        std::env::set_var("DO_NOT_TRACK", "false");
+        std::env::remove_var("DISABLE_ERROR_REPORTING");
+        std::env::remove_var("DISABLE_FEEDBACK_COMMAND");
+        std::env::remove_var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+    }
+
+    let mut c = cfg();
+    c.env_allow.clear();
+    let empty_allow_env = provider::env(&c);
+    for key in TELEMETRY_KEYS {
+        let vals: Vec<&str> = empty_allow_env
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(vals, vec!["1"], "{key} with empty env_allow: {vals:?}");
+    }
+
+    c.env_allow = TELEMETRY_KEYS.iter().map(|s| (*s).to_string()).collect();
+    let allowed_env = provider::env(&c);
+    for key in TELEMETRY_KEYS {
+        let vals: Vec<&str> = allowed_env
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(vals, vec!["1"], "{key} with allowlisted parent override: {vals:?}");
+    }
+
+    unsafe {
+        std::env::remove_var("DISABLE_TELEMETRY");
+        std::env::remove_var("DO_NOT_TRACK");
+    }
+}
