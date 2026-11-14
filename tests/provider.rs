@@ -185,8 +185,9 @@ fn agy_parses_json_from_response_when_structured_output_absent() {
 
     let multi_turn = r#"{"conversation_id":"011bf159-6964-4269-8bc2-96b3e6e1d3fe","status":"SUCCESS","response":"{\"status\":\"done\",\"summary\":\"first\",\"files_changed\":[]}\nThe task is complete.\n\n{\"status\":\"done\",\"summary\":\"final\",\"files_changed\":[\"x.txt\"]}\n","num_turns":4,"usage":{"input_tokens":20,"output_tokens":10,"cache_read_tokens":5}}"#;
     let p = provider::parse(Provider::Agy, multi_turn);
-    assert!(p.structured.is_none());
-    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["summary"], "first");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"], serde_json::json!([]));
 
     let plain = r#"{"conversation_id":"c1","status":"SUCCESS","response":"not json at all"}"#;
     let p = provider::parse(Provider::Agy, plain);
@@ -203,8 +204,8 @@ fn agy_fallback_rejects_prose_and_allows_fenced_json() {
 
     let two_objs = r#"{"conversation_id":"c1","status":"SUCCESS","response":"{\"status\":\"done\"}\n{\"status\":\"blocked\"}"}"#;
     let p = provider::parse(Provider::Agy, two_objs);
-    assert!(p.structured.is_none(), "multiple JSON objects must fail closed");
-    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
 
     let fenced = r#"{"conversation_id":"c1","status":"SUCCESS","response":"  ```json\n{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"a.rs\"]}\n```  "}"#;
     let p = provider::parse(Provider::Agy, fenced);
@@ -226,4 +227,33 @@ fn auth_errors_trigger_limit_hit() {
     let raw_auth = "Error: Not logged in. Please run /login";
     let p = provider::parse(Provider::Claude, raw_auth);
     assert!(p.limit_hit, "raw auth error must set limit_hit");
+}
+
+#[test]
+fn agy_parses_leading_json_before_duplicate_and_prose() {
+    let real_shape = r#"{"conversation_id":"7f8f3983-b90a-42af-b991-45f056771e99","status":"SUCCESS","response":"{\"status\": \"done\", \"summary\": \"Created x.txt at the repository root containing hello.\", \"files_changed\": [\"x.txt\"]}\n{\"status\": \"done\", \"summary\": \"Created x.txt at the repository root containing hello.\", \"files_changed\": [\"x.txt\"]}\n`x.txt` has been created at `/tmp/fake-tmp/a \u0026 b/repo/x.txt` containing `hello`, but no `finish` tool is available in my tool declarations (`run_command`, `read_file`, `write_file`, `edit_file`, `manage_task`).\n\n```json\n{\"status\": \"done\", \"summary\": \"Created x.txt at the repository root containing hello.\", \"files_changed\": [\"x.txt\"]}\n```\n{\"status\": \"done\", \"summary\": \"Created x.txt at the repository root containing hello. Note: no finish tool is available in the tool declarations.\", \"files_changed\": [\"x.txt\"]}\n","duration_seconds":18.32156563,"num_turns":4,"usage":{"input_tokens":18992,"output_tokens":1519,"thinking_tokens":1098,"cache_read_tokens":20232,"total_tokens":20511}}"#;
+    let p = provider::parse(Provider::Agy, real_shape);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(
+        p.structured.as_ref().unwrap()["summary"],
+        "Created x.txt at the repository root containing hello."
+    );
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "x.txt");
+
+    let fenced_then_prose = r#"{"conversation_id":"c1","status":"SUCCESS","response":"  ```json\n{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"b.rs\"]}\n```\nExtra trailing prose."}"#;
+    let p = provider::parse(Provider::Agy, fenced_then_prose);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "b.rs");
+
+    let prose_before_fence = r#"{"conversation_id":"c1","status":"SUCCESS","response":"Here it is:\n```json\n{\"status\":\"done\"}\n```"}"#;
+    let p = provider::parse(Provider::Agy, prose_before_fence);
+    assert!(p.structured.is_none());
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+
+    let array_before_obj = r#"{"conversation_id":"c1","status":"SUCCESS","response":"[1,2]\n{\"status\":\"done\"}"}"#;
+    let p = provider::parse(Provider::Agy, array_before_obj);
+    assert!(p.structured.is_none());
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
 }

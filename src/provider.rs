@@ -274,12 +274,10 @@ fn parse_claude(stdout: &str) -> Parsed {
     }
 }
 
-fn parse_whole_json_object(s: &str) -> Option<Value> {
-    let mut t = s.trim();
-    if let Some(after_open) = t.strip_prefix("```")
-        && let Some(inner) = after_open.strip_suffix("```")
-    {
-        let body = if let Some((lang, rest)) = inner.split_once('\n')
+fn parse_leading_json_object(s: &str) -> Option<Value> {
+    let mut t = s.trim_start();
+    if let Some(after_open) = t.strip_prefix("```") {
+        let body = if let Some((lang, rest)) = after_open.split_once('\n')
             && lang
                 .trim()
                 .chars()
@@ -287,11 +285,13 @@ fn parse_whole_json_object(s: &str) -> Option<Value> {
         {
             rest
         } else {
-            inner
+            after_open
         };
-        t = body.trim();
+        t = body.trim_start();
     }
-    serde_json::from_str::<Value>(t)
+    serde_json::Deserializer::from_str(t)
+        .into_iter::<Value>()
+        .next()?
         .ok()
         .filter(|v| v.is_object())
 }
@@ -341,7 +341,7 @@ fn parse_agy(stdout: &str) -> Parsed {
         val.get("structured_output")
             .cloned()
             .filter(|v| !v.is_null())
-            .or_else(|| parse_whole_json_object(resp_text))
+            .or_else(|| parse_leading_json_object(resp_text))
     } else {
         None
     };
