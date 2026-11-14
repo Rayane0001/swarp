@@ -178,3 +178,37 @@ fn formats_round_trip() {
     let (_, out) = run_guard("agy", &format!(r#"{{"toolCall":{{"name":"write_to_file","args":{{"TargetFile":"{WT}/../x"}}}}}}"#), true);
     assert!(out.contains("deny"));
 }
+
+#[test]
+fn dir_glob_blocks_bare_directory_path() {
+    assert!(matches!(tool("Write", ".relay"), Verdict::Deny(_)));
+    assert!(matches!(tool("Write", "tests"), Verdict::Deny(_)));
+    assert!(matches!(bash("echo x > tests"), Verdict::Deny(_)));
+}
+
+#[test]
+fn command_bypasses_and_spaced_ampersand_paths() {
+    let rows: &[(&str, bool)] = &[
+        ("git -C ../../repo reset --hard", false),
+        ("git -C ../_integration reset --hard", false),
+        ("git -C \"x status\" push", false),
+        ("git -C", false),
+        ("git -C \"/w/a & b/T1\" status", true),
+        ("echo hi | tee \"/w/a & b/T1/out.txt\"", true),
+        ("cargo --manifest-path Cargo.toml publish", false),
+        ("docker image push img", false),
+        ("docker --context default push img", false),
+        ("sh -c 'echo x > ../outside.txt'", false),
+        ("bash -c \"echo x >> .relay/plan.json\"", false),
+        ("sh -lc 'git -C ../outside status'", false),
+        ("sh tests/t.sh", true),
+    ];
+    let mut bad = vec![];
+    for (cmd, ok) in rows {
+        let v = bash(cmd);
+        if matches!(v, Verdict::Allow) != *ok {
+            bad.push(format!("{cmd:?}: expected allowed={ok}, got {v:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

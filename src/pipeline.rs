@@ -142,6 +142,12 @@ fn compile_globs<'a>(
                     .build()
                     .with_context(|| format!("invalid glob {pat:?}"))?,
             );
+            builder.add(
+                GlobBuilder::new(trimmed)
+                    .literal_separator(true)
+                    .build()
+                    .with_context(|| format!("invalid glob {pat:?}"))?,
+            );
         } else {
             builder.add(
                 GlobBuilder::new(pat)
@@ -149,6 +155,16 @@ fn compile_globs<'a>(
                     .build()
                     .with_context(|| format!("invalid glob {pat:?}"))?,
             );
+            if let Some(prefix) = trimmed.strip_suffix("/**")
+                && !prefix.is_empty()
+            {
+                builder.add(
+                    GlobBuilder::new(prefix)
+                        .literal_separator(true)
+                        .build()
+                        .with_context(|| format!("invalid glob {pat:?}"))?,
+                );
+            }
             if match_basename && !pat.contains('/') {
                 builder.add(
                     GlobBuilder::new(&format!("**/{pat}"))
@@ -253,15 +269,6 @@ fn call_with_reroute(
             return Ok(None);
         };
         let model_cfg = &ctx.cfg.models[pick.model];
-        let resume = if role == Role::Implementer {
-            task.rt
-                .last_call
-                .as_ref()
-                .and_then(|(mid, sid)| (mid == &model_cfg.id).then_some(sid.as_str()))
-        } else {
-            None
-        };
-
         let outcome = crate::worker::call(
             &ctx.cfg,
             &ctx.paths,
@@ -271,7 +278,7 @@ fn call_with_reroute(
             pick.model,
             effort,
             &prompt,
-            resume,
+            None,
             pick.degraded,
         );
         if outcome.limit_hit {
@@ -359,6 +366,7 @@ fn revert_protected(ctx: &Ctx, wt: &Path, base: &str) -> Result<Vec<String>> {
 fn step_write_tests(
     ctx: &Ctx,
     wt: &Path,
+    base_sha: &str,
     task: &Task,
     limit_hits: &mut HashMap<String, u32>,
 ) -> Result<bool> {
@@ -419,8 +427,16 @@ fn step_write_tests(
         return Ok(true);
     }
 
+    let non_test_since_base: Vec<String> = git::changed(wt, base_sha)?
+        .into_iter()
+        .filter(|p| protected_globs.is_match(p) || !test_globs.is_match(p))
+        .collect();
+    if !non_test_since_base.is_empty() {
+        git::revert(wt, base_sha, &non_test_since_base)?;
+    }
+
     let red = gates::run(wt, &task.verify, ctx.cfg.gate_timeout_s);
-    revert_protected(ctx, wt, &call_base)?;
+    revert_protected(ctx, wt, base_sha)?;
     if red.ok {
         fail_tests(ctx, &task.id, "tests pass before implementation".to_string())?;
         return Ok(true);
@@ -771,7 +787,11 @@ fn step_merge(
 
     enum MergeOutcome {
         Done,
-        Conflict { new_base: String, paths: Vec<String> },
+        Conflict {
+            new_base: String,
+            paths: Vec<String>,
+            next_status: Status,
+        },
     }
 
     let outcome = {
@@ -782,8 +802,27 @@ fn step_merge(
                 MergeOutcome::Done
             }
             Merge::Conflict => {
+                let pre_reset_head = git::head(wt)?;
                 let integ_files = git::diff_names(integration, base_sha, "HEAD")?;
                 let task_files = git::changed(wt, base_sha)?;
+                let test_globs = compile_globs(
+                    ctx.cfg
+                        .test_globs
+                        .iter()
+                        .chain(task.tests.iter())
+                        .map(String::as_str),
+                    false,
+                )?;
+                let protected_globs = compile_globs(
+                    ctx.cfg.protected_globs.iter().map(String::as_str),
+                    false,
+                )?;
+                let test_files: Vec<String> = git::diff_names(wt, base_sha, &pre_reset_head)?
+                    .into_iter()
+                    .filter(|p| test_globs.is_match(p) && !protected_globs.is_match(p))
+                    .collect();
+                let test_conflict = test_files.iter().any(|p| integ_files.contains(p));
+
                 let mut conflict_paths: Vec<String> = task_files
                     .iter()
                     .filter(|p| integ_files.contains(p))
@@ -794,9 +833,19 @@ fn step_merge(
                 }
                 git::reset_hard(wt, &int_branch)?;
                 let new_base = git::head(wt)?;
+                let next_status = if test_conflict {
+                    Status::Tests
+                } else {
+                    if !test_files.is_empty() {
+                        git::revert(wt, &pre_reset_head, &test_files)?;
+                        git::commit_all(wt, &format!("relay: {} tests", task.id))?;
+                    }
+                    Status::Impl
+                };
                 MergeOutcome::Conflict {
                     new_base,
                     paths: conflict_paths,
+                    next_status,
                 }
             }
         }
@@ -810,11 +859,15 @@ fn step_merge(
             })?;
             Ok(Some(TaskResult::Merged))
         }
-        MergeOutcome::Conflict { new_base, paths } => {
+        MergeOutcome::Conflict {
+            new_base,
+            paths,
+            next_status,
+        } => {
             *base_sha = new_base;
             let reason = format!("merge conflict with: {}", paths.join(", "));
             update_task(ctx, &task.id, "merge", "conflict", |t| {
-                t.rt.status = Status::Impl;
+                t.rt.status = next_status;
                 t.rt.attempts += 1;
                 t.rt.approved = false;
                 t.rt.feedback = Some(reason);
@@ -860,7 +913,7 @@ pub fn run_task(ctx: &Ctx, task_id: &str) -> Result<TaskResult> {
                 return Ok(TaskResult::Blocked);
             }
             Step::WriteTests => {
-                if !step_write_tests(ctx, &wt, &task, &mut limit_hits)? {
+                if !step_write_tests(ctx, &wt, &base_sha, &task, &mut limit_hits)? {
                     return Ok(TaskResult::Waiting);
                 }
             }

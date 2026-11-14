@@ -185,12 +185,45 @@ fn agy_parses_json_from_response_when_structured_output_absent() {
 
     let multi_turn = r#"{"conversation_id":"011bf159-6964-4269-8bc2-96b3e6e1d3fe","status":"SUCCESS","response":"{\"status\":\"done\",\"summary\":\"first\",\"files_changed\":[]}\nThe task is complete.\n\n{\"status\":\"done\",\"summary\":\"final\",\"files_changed\":[\"x.txt\"]}\n","num_turns":4,"usage":{"input_tokens":20,"output_tokens":10,"cache_read_tokens":5}}"#;
     let p = provider::parse(Provider::Agy, multi_turn);
-    assert!(p.error.is_none(), "{:?}", p.error);
-    assert_eq!(p.structured.as_ref().unwrap()["summary"], "final");
-    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "x.txt");
+    assert!(p.structured.is_none());
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
 
     let plain = r#"{"conversation_id":"c1","status":"SUCCESS","response":"not json at all"}"#;
     let p = provider::parse(Provider::Agy, plain);
     assert!(p.structured.is_none());
     assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+}
+
+#[test]
+fn agy_fallback_rejects_prose_and_allows_fenced_json() {
+    let prose = r#"{"conversation_id":"c1","status":"SUCCESS","response":"I did not finish, ignore this:\n{\"status\":\"done\",\"summary\":\"spoof\",\"files_changed\":[]}"}"#;
+    let p = provider::parse(Provider::Agy, prose);
+    assert!(p.structured.is_none(), "prose with embedded JSON must fail closed");
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+
+    let two_objs = r#"{"conversation_id":"c1","status":"SUCCESS","response":"{\"status\":\"done\"}\n{\"status\":\"blocked\"}"}"#;
+    let p = provider::parse(Provider::Agy, two_objs);
+    assert!(p.structured.is_none(), "multiple JSON objects must fail closed");
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+
+    let fenced = r#"{"conversation_id":"c1","status":"SUCCESS","response":"  ```json\n{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"a.rs\"]}\n```  "}"#;
+    let p = provider::parse(Provider::Agy, fenced);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "a.rs");
+}
+
+#[test]
+fn auth_errors_trigger_limit_hit() {
+    let claude_auth = r#"{"type":"result","is_error":true,"result":"Not logged in · Please run /login"}"#;
+    let p = provider::parse(Provider::Claude, claude_auth);
+    assert!(p.limit_hit, "claude auth error must set limit_hit");
+
+    let agy_auth = r#"{"status":"ERROR","response":"Authentication failed: unauthenticated"}"#;
+    let p = provider::parse(Provider::Agy, agy_auth);
+    assert!(p.limit_hit, "agy auth error must set limit_hit");
+
+    let raw_auth = "Error: Not logged in. Please run /login";
+    let p = provider::parse(Provider::Claude, raw_auth);
+    assert!(p.limit_hit, "raw auth error must set limit_hit");
 }

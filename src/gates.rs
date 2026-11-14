@@ -160,6 +160,11 @@ pub fn run(dir: &Path, cmds: &[String], timeout_s: u64) -> GateResult {
     for cmd_str in cmds {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", cmd_str]).current_dir(dir);
+        for (k, _) in std::env::vars_os() {
+            if crate::provider::is_secret_env(&k.to_string_lossy()) {
+                cmd.env_remove(&k);
+            }
+        }
         match output_timeout(cmd, timeout_s) {
             Ok(Some(out)) if out.status.success() => {}
             Ok(Some(out)) => {

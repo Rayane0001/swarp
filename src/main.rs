@@ -366,8 +366,11 @@ fn import_plan(file: &std::path::Path) -> Result<(), Vec<String>> {
     let paths = relay::state::paths(&cwd).map_err(|e| vec![format!("{e:#}")])?;
     let raw = std::fs::read_to_string(file)
         .map_err(|e| vec![format!("cannot read {}: {e}", file.display())])?;
-    let plan: relay::plan::Plan =
+    let mut plan: relay::plan::Plan =
         serde_json::from_str(&raw).map_err(|e| vec![format!("invalid plan JSON: {e}")])?;
+    for t in &mut plan.tasks {
+        t.rt = relay::plan::Runtime::default();
+    }
     relay::plan::validate(&plan)?;
     let _lock = relay::state::lock(&paths).map_err(|e| vec![format!("{e:#}")])?;
     relay::plan::save(&paths, &plan).map_err(|e| vec![format!("{e:#}")])?;

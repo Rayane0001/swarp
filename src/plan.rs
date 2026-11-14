@@ -52,6 +52,7 @@ pub struct Runtime {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub title: String,
@@ -71,6 +72,7 @@ pub struct Task {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     pub slug: String,
     pub tasks: Vec<Task>,
@@ -123,8 +125,29 @@ pub fn validate(p: &Plan) -> std::result::Result<(), Vec<String>> {
         if t.verify.is_empty() {
             errs.push(format!("task {}: verify must not be empty", t.id));
         }
+        for cmd in &t.verify {
+            if cmd.trim().is_empty() {
+                errs.push(format!("task {}: verify entries must not be empty", t.id));
+            }
+        }
         if t.kind == Kind::Code && t.tests.is_empty() {
             errs.push(format!("task {}: code task must specify tests", t.id));
+        }
+        for pat in &t.tests {
+            if pat.trim().is_empty() {
+                errs.push(format!("task {}: test path must not be empty", t.id));
+            } else if pat.starts_with('/')
+                || pat.starts_with('\\')
+                || !std::path::Path::new(pat).is_relative()
+                || pat.split(['/', '\\']).any(|seg| matches!(seg, "." | ".."))
+            {
+                errs.push(format!(
+                    "task {}: test path {pat:?} must be relative without '.' or '..'",
+                    t.id
+                ));
+            } else if let Err(e) = globset::GlobBuilder::new(pat).literal_separator(true).build() {
+                errs.push(format!("task {}: invalid test glob {pat:?}: {e}", t.id));
+            }
         }
     }
 

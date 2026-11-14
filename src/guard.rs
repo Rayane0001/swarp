@@ -40,7 +40,22 @@ const GIT_OK: &[&str] = &[
 fn try_globs(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
-        builder.add(GlobBuilder::new(pat).literal_separator(true).build()?);
+        let trimmed = pat.trim_end_matches('/');
+        if pat.ends_with('/') && !trimmed.is_empty() {
+            builder.add(
+                GlobBuilder::new(&format!("{trimmed}/**"))
+                    .literal_separator(true)
+                    .build()?,
+            );
+            builder.add(GlobBuilder::new(trimmed).literal_separator(true).build()?);
+        } else {
+            builder.add(GlobBuilder::new(pat).literal_separator(true).build()?);
+            if let Some(prefix) = trimmed.strip_suffix("/**")
+                && !prefix.is_empty()
+            {
+                builder.add(GlobBuilder::new(prefix).literal_separator(true).build()?);
+            }
+        }
     }
     builder.build()
 }
@@ -153,40 +168,6 @@ fn check_write_target(raw: &str, worktree: &Path, protected: &GlobSet) -> Result
         return Err(format!("write target {raw:?} matches protected path"));
     }
     Ok(())
-}
-
-/// Port of kgkit `agy_hook.py` `_segments`: strip quotes/backslashes, split on shell separators.
-fn segments(cmd: &str) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur_seg = Vec::new();
-    let mut cur_tok = String::new();
-
-    for ch in cmd.chars() {
-        match ch {
-            '\\' | '"' | '\'' => {}
-            ';' | '&' | '|' | '`' | '(' | ')' | '{' | '}' | '$' | '\n' | '\r' => {
-                if !cur_tok.is_empty() {
-                    cur_seg.push(std::mem::take(&mut cur_tok));
-                }
-                if !cur_seg.is_empty() {
-                    out.push(std::mem::take(&mut cur_seg));
-                }
-            }
-            c if c.is_ascii_whitespace() => {
-                if !cur_tok.is_empty() {
-                    cur_seg.push(std::mem::take(&mut cur_tok));
-                }
-            }
-            c => cur_tok.push(c),
-        }
-    }
-    if !cur_tok.is_empty() {
-        cur_seg.push(cur_tok);
-    }
-    if !cur_seg.is_empty() {
-        out.push(cur_seg);
-    }
-    out
 }
 
 fn has_var_expansion(cmd: &str) -> bool {
@@ -394,7 +375,7 @@ fn quote_aware_segments(cmd: &str) -> Vec<Vec<String>> {
             continue;
         }
         let (word, next_i) = read_shell_word(&chars, i);
-        if !word.is_empty() {
+        if !word.is_empty() || matches!(ch, '"' | '\'') {
             cur.push(word);
         }
         i = next_i.max(i + 1);
@@ -423,6 +404,18 @@ fn check_tee_targets(toks: &[String], worktree: &Path, protected: &GlobSet) -> R
 }
 
 fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), String> {
+    check_command_depth(cmd, worktree, protected, 0)
+}
+
+fn check_command_depth(
+    cmd: &str,
+    worktree: &Path,
+    protected: &GlobSet,
+    depth: u8,
+) -> Result<(), String> {
+    if depth > 8 {
+        return Err("shell nesting too deep".into());
+    }
     if contains_credential(cmd) {
         return Err("credential paths are denied".into());
     }
@@ -435,16 +428,7 @@ fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), 
     }
     check_redirections(cmd, worktree, protected)?;
 
-    for toks in quote_aware_segments(cmd) {
-        if let Some(pos) = toks
-            .iter()
-            .position(|t| t.rsplit('/').next().unwrap_or(t) == "tee")
-        {
-            check_tee_targets(&toks[pos + 1..], worktree, protected)?;
-        }
-    }
-
-    let segs = segments(cmd);
+    let segs = quote_aware_segments(cmd);
     for toks in &segs {
         let names: Vec<&str> = toks
             .iter()
@@ -484,6 +468,10 @@ fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), 
                         if rest[j] != "-C" {
                             return Err(format!("git global option {} is not allowed", rest[j]));
                         }
+                        let dir = rest
+                            .get(j + 1)
+                            .ok_or_else(|| "git -C requires a directory".to_string())?;
+                        check_write_target(dir, worktree, &GlobSet::empty())?;
                         j += 2;
                     }
                     let sub = rest.get(j).map(String::as_str).unwrap_or("");
@@ -492,33 +480,24 @@ fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), 
                     }
                 }
                 "npm" | "pnpm" | "yarn" => {
-                    let sub = toks[i + 1..]
-                        .iter()
-                        .find(|t| !t.starts_with('-'))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    if sub == "publish" || toks[i + 1..].iter().any(|t| t == "publish") {
+                    if toks[i + 1..].iter().any(|t| t == "publish") {
                         return Err(format!("{name} publish is not allowed"));
                     }
                 }
                 "cargo" => {
-                    let sub = toks[i + 1..]
+                    if let Some(sub) = toks[i + 1..]
                         .iter()
-                        .find(|t| !t.starts_with('-') && !t.starts_with('+'))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    if matches!(sub, "publish" | "login" | "owner" | "yank") {
+                        .find(|t| matches!(t.as_str(), "publish" | "login" | "owner" | "yank"))
+                    {
                         return Err(format!("cargo {sub} is not allowed"));
                     }
                 }
                 "twine" => return Err("twine is not allowed".into()),
                 "docker" => {
-                    let sub = toks[i + 1..]
+                    if let Some(sub) = toks[i + 1..]
                         .iter()
-                        .find(|t| !t.starts_with('-'))
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    if matches!(sub, "push" | "login") {
+                        .find(|t| matches!(t.as_str(), "push" | "login"))
+                    {
                         return Err(format!("docker {sub} is not allowed"));
                     }
                 }
@@ -530,6 +509,41 @@ fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), 
                 }
                 "tee" => {
                     check_tee_targets(&toks[i + 1..], worktree, protected)?;
+                }
+                "sh" | "bash" | "dash" | "zsh" | "ksh" => {
+                    let rest = &toks[i + 1..];
+                    let mut has_c = false;
+                    let mut script: Option<&str> = None;
+                    let mut after_dd = false;
+                    let mut skip_next = false;
+                    for tok in rest {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if !after_dd && tok == "--" {
+                            after_dd = true;
+                            continue;
+                        }
+                        if !after_dd && (tok == "-o" || tok == "+o") {
+                            skip_next = true;
+                            continue;
+                        }
+                        if !after_dd && tok.starts_with('-') {
+                            if tok == "-c" || (!tok.starts_with("--") && tok[1..].contains('c')) {
+                                has_c = true;
+                            }
+                            continue;
+                        }
+                        if has_c {
+                            script = Some(tok.as_str());
+                        }
+                        break;
+                    }
+                    if has_c {
+                        let s = script.ok_or_else(|| format!("{name} -c missing script"))?;
+                        check_command_depth(s, worktree, protected, depth + 1)?;
+                    }
                 }
                 _ => {}
             }

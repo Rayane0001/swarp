@@ -1,9 +1,10 @@
 //! Pure quota-aware model selection.
 
-use crate::config::Config;
+use crate::config::{Config, Provider};
 use crate::plan::{Difficulty, Task};
 use crate::quota::{PoolQuota, QuotaView};
 use std::cmp::Ordering;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -30,10 +31,44 @@ pub struct Pick {
     pub degraded: bool,
 }
 
-/// Returns the minimum known remaining fraction across a pool's windows, or `None` if unknown.
-fn pool_headroom(pq: Option<&PoolQuota>) -> Option<f64> {
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn binary_on_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_executable(&dir.join(bin)))
+}
+
+fn provider_available(provider: Provider) -> bool {
+    match provider {
+        Provider::Fake => true,
+        Provider::Claude => binary_on_path("claude"),
+        Provider::Agy => binary_on_path("agy"),
+    }
+}
+
+/// Returns the minimum known remaining fraction across a pool's non-expired windows, or `None` if unknown.
+fn pool_headroom(pq: Option<&PoolQuota>, now: i64) -> Option<f64> {
     pq?.windows
         .iter()
+        .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
         .filter_map(|w| w.left.filter(|l| l.is_finite()))
         .min_by(f64::total_cmp)
 }
@@ -45,11 +80,14 @@ pub fn pick(cfg: &Config, q: &QuotaView, req: &Request) -> Option<Pick> {
         .iter()
         .enumerate()
         .filter_map(|(idx, m)| {
+            if !provider_available(m.provider) {
+                return None;
+            }
             let pq = q.get(&m.pool);
             if pq.and_then(|p| p.paused_until).is_some_and(|u| u > req.now) {
                 return None;
             }
-            let headroom = pool_headroom(pq);
+            let headroom = pool_headroom(pq, req.now);
             if let Some(left) = headroom {
                 if left < cfg.min_left {
                     return None;
@@ -80,8 +118,8 @@ pub fn pick(cfg: &Config, q: &QuotaView, req: &Request) -> Option<Pick> {
         .min_by(|(i1, m1, h1), (i2, m2, h2)| {
             (m1.tier != req.tier)
                 .cmp(&(m2.tier != req.tier))
-                .then_with(|| (m1.pool == req.host_pool).cmp(&(m2.pool == req.host_pool)))
                 .then_with(|| h1.is_none().cmp(&h2.is_none()))
+                .then_with(|| (m1.pool == req.host_pool).cmp(&(m2.pool == req.host_pool)))
                 .then_with(|| match (h1, h2) {
                     (Some(a), Some(b)) => b.total_cmp(a),
                     _ => Ordering::Equal,

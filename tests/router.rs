@@ -158,3 +158,30 @@ fn tier_for_table() {
     assert_eq!(router::tier_for(Role::Reviewer, &t), 1);
     assert_eq!(router::tier_for(Role::TestAuthor, &t), 2);
 }
+
+#[test]
+fn expired_window_ignored_for_headroom() {
+    let c = cfg(&[("a", 2, "f", "p1")]);
+    let mut qv = QuotaView::new();
+    qv.insert(
+        "p1".into(),
+        PoolQuota {
+            windows: vec![
+                Window { name: "5h".into(), left: Some(0.0), resets_at: Some(NOW - 1) },
+                Window { name: "7d".into(), left: Some(0.8), resets_at: Some(NOW + 3600) },
+            ],
+            source: Source::Vendor,
+            paused_until: None,
+        },
+    );
+    assert_eq!(picked(&c, &qv, &req(2, None)).as_deref(), Some("a"));
+
+    // All windows expired -> headroom is unknown, still eligible.
+    qv.get_mut("p1").unwrap().windows.pop();
+    assert_eq!(picked(&c, &qv, &req(2, None)).as_deref(), Some("a"));
+
+    // Known host pool beats unknown non-host pool.
+    let c2 = cfg(&[("h", 2, "a", "host"), ("u", 2, "a", "other")]);
+    let qv2 = q(&[("host", Some(0.8)), ("other", None)]);
+    assert_eq!(picked(&c2, &qv2, &req(2, None)).as_deref(), Some("h"));
+}

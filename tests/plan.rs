@@ -168,3 +168,46 @@ fn relay_symlink_refused() {
     let e = relay::state::paths(&r).err().expect("symlinked .relay must be refused");
     assert!(e.to_string().contains(".relay"), "{e}");
 }
+
+#[test]
+fn validate_rejects_bad_tests_and_verify() {
+    for bad_test in ["", "   ", ".", "..", "../x", "tests/../x", "tests/./x", "/abs/test.sh", "tests/[unclosed"] {
+        let mut t = task_json("T1", &[]);
+        t["tests"] = serde_json::json!([bad_test]);
+        let errs = plan::validate(&parse(plan_json(vec![t]))).expect_err(bad_test);
+        assert!(errs.iter().any(|e| e.contains("T1")), "{bad_test:?}: {errs:?}");
+    }
+    for bad_verify in ["", "   "] {
+        let mut t = task_json("T1", &[]);
+        t["verify"] = serde_json::json!([bad_verify]);
+        let errs = plan::validate(&parse(plan_json(vec![t]))).expect_err(bad_verify);
+        assert!(errs.iter().any(|e| e.contains("T1")), "{bad_verify:?}: {errs:?}");
+    }
+}
+
+#[test]
+fn import_rejects_unknown_fields_and_resets_rt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+
+    // Unknown field on task -> rejected with exit 2.
+    let bad_file = tmp.path().join("unknown_field.json");
+    let mut t_bad = task_json("T1", &[]);
+    t_bad["depend_on"] = serde_json::json!([]);
+    std::fs::write(&bad_file, plan_json(vec![t_bad]).to_string()).unwrap();
+    let o = Command::new(bin()).current_dir(&r).args(["plan", "import"]).arg(&bad_file).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "unknown field must be rejected");
+
+    // Pre-populated rt -> stripped/reset to default.
+    let rt_file = tmp.path().join("with_rt.json");
+    let mut t_rt = task_json("T1", &[]);
+    t_rt["rt"] = serde_json::json!({"status": "needs_approval", "approved": true, "attempts": 3});
+    std::fs::write(&rt_file, plan_json(vec![t_rt]).to_string()).unwrap();
+    let o = Command::new(bin()).current_dir(&r).args(["plan", "import"]).arg(&rt_file).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let p = relay::state::paths(&r).unwrap();
+    let loaded = plan::load(&p).unwrap();
+    assert_eq!(loaded.tasks[0].rt.status, Status::Todo);
+    assert!(!loaded.tasks[0].rt.approved);
+    assert_eq!(loaded.tasks[0].rt.attempts, 0);
+}

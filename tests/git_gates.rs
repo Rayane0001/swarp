@@ -222,3 +222,60 @@ fn output_timeout_helper() {
     let o = gates::output_timeout(c, 5).unwrap().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
 }
+
+#[test]
+fn revert_never_traverses_symlinked_ancestors() {
+    let (tmp, p) = setup();
+    std::fs::create_dir_all(p.repo.join("tests")).unwrap();
+    std::fs::write(p.repo.join("tests/t.sh"), "orig\n").unwrap();
+    git(&p.repo, &["add", "tests/t.sh"]);
+    git(&p.repo, &["commit", "-qm", "add tests"]);
+
+    git::ensure_integration(&p, "demo").unwrap();
+    let (wt, base) = git::task_worktree(&p, "demo", "T1").unwrap();
+
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("target"), "keep\n").unwrap();
+    std::fs::write(outside.join("t.sh"), "outside\n").unwrap();
+
+    // Case A: staged path under new dir replaced by symlink to outside.
+    std::fs::create_dir_all(wt.join("d")).unwrap();
+    std::fs::write(wt.join("d/target"), "x").unwrap();
+    git(&wt, &["add", "d/target"]);
+    std::fs::remove_dir_all(wt.join("d")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt.join("d")).unwrap();
+
+    git::revert(&wt, &base, &["d/target".into()]).unwrap();
+    assert!(outside.join("target").exists(), "external file must not be deleted");
+    assert!(std::fs::symlink_metadata(wt.join("d")).is_err());
+
+    // Case B: tracked dir replaced by symlink to outside.
+    std::fs::remove_dir_all(wt.join("tests")).unwrap();
+    std::os::unix::fs::symlink(&outside, wt.join("tests")).unwrap();
+    git::revert(&wt, &base, &["tests/t.sh".into()]).unwrap();
+    assert_eq!(std::fs::read_to_string(wt.join("tests/t.sh")).unwrap(), "orig\n");
+    assert_eq!(std::fs::read_to_string(outside.join("t.sh")).unwrap(), "outside\n");
+}
+
+#[test]
+fn gate_strips_secret_env() {
+    let (_t, p) = setup();
+    unsafe {
+        std::env::set_var("RELAY_TEST_API_KEY", "secret-api-123");
+        std::env::set_var("RELAY_TEST_AUTH_TOKEN", "secret-auth-456");
+        std::env::set_var("GH_TOKEN", "secret-gh-789");
+        std::env::set_var("GITHUB_TOKEN", "secret-github-000");
+        std::env::set_var("RELAY_TEST_SAFE_VAR", "keep-me");
+    }
+    let r = gates::run(
+        &p.repo,
+        &["echo \"$RELAY_TEST_API_KEY|$RELAY_TEST_AUTH_TOKEN|$GH_TOKEN|$GITHUB_TOKEN|$RELAY_TEST_SAFE_VAR\" >&2; exit 1".into()],
+        10,
+    );
+    assert!(!r.ok);
+    for secret in ["secret-api-123", "secret-auth-456", "secret-gh-789", "secret-github-000"] {
+        assert!(!r.excerpt.contains(secret), "secret leaked in excerpt: {}", r.excerpt);
+    }
+    assert!(r.excerpt.contains("keep-me"), "benign env must be preserved: {}", r.excerpt);
+}

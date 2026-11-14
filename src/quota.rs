@@ -194,7 +194,13 @@ fn read_agy(dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
             && now.saturating_sub(system_time_to_unix(mtime)) < AGY_TTL_S
             && let Ok(raw) = std::fs::read_to_string(&path)
         {
-            return parse_agy_usage(&raw);
+            let cached = parse_agy_usage(&raw);
+            let expired_exhausted = cached.values().flatten().any(|w| {
+                w.left.is_some_and(|l| l < 0.5) && w.resets_at.is_some_and(|r| r <= now)
+            });
+            if !expired_exhausted {
+                return cached;
+            }
         }
     }
 

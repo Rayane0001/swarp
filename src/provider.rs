@@ -171,11 +171,20 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
     }
 }
 
+pub(crate) fn is_auth_error(lower: &str) -> bool {
+    lower.contains("not logged in")
+        || lower.contains("/login")
+        || lower.contains("authentication")
+        || lower.contains("unauthenticated")
+}
+
 fn parse_claude(stdout: &str) -> Parsed {
     let val: Value = match serde_json::from_str::<Value>(stdout) {
         Ok(v) => v,
         Err(e) => {
+            let lower = stdout.to_ascii_lowercase();
             return Parsed {
+                limit_hit: is_auth_error(&lower),
                 error: Some(format!("invalid claude JSON: {e}")),
                 ..Default::default()
             };
@@ -214,7 +223,8 @@ fn parse_claude(stdout: &str) -> Parsed {
     let api_429 = obj.get("api_error_status").and_then(Value::as_u64) == Some(429);
     let result_text = obj.get("result").and_then(Value::as_str).unwrap_or("");
     let lower = result_text.to_ascii_lowercase();
-    let has_limit_msg = lower.contains("usage limit") || lower.contains("rate limit");
+    let has_limit_msg =
+        lower.contains("usage limit") || lower.contains("rate limit") || is_auth_error(&lower);
     let limit_hit =
         api_429 || ((is_error || obj.get("structured_output").is_none()) && has_limit_msg);
 
@@ -264,23 +274,26 @@ fn parse_claude(stdout: &str) -> Parsed {
     }
 }
 
-fn extract_last_json_object(s: &str) -> Option<Value> {
-    let mut last = None;
-    let mut i = 0;
-    while let Some(rel) = s[i..].find('{') {
-        let start = i + rel;
-        let mut de = serde_json::Deserializer::from_str(&s[start..]).into_iter::<Value>();
-        match de.next() {
-            Some(Ok(v)) if v.is_object() => {
-                last = Some(v);
-                i = start + de.byte_offset().max(1);
-            }
-            _ => {
-                i = start + 1;
-            }
-        }
+fn parse_whole_json_object(s: &str) -> Option<Value> {
+    let mut t = s.trim();
+    if let Some(after_open) = t.strip_prefix("```")
+        && let Some(inner) = after_open.strip_suffix("```")
+    {
+        let body = if let Some((lang, rest)) = inner.split_once('\n')
+            && lang
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            rest
+        } else {
+            inner
+        };
+        t = body.trim();
     }
-    last
+    serde_json::from_str::<Value>(t)
+        .ok()
+        .filter(|v| v.is_object())
 }
 
 fn parse_agy(stdout: &str) -> Parsed {
@@ -293,7 +306,9 @@ fn parse_agy(stdout: &str) -> Parsed {
             };
         }
         Err(e) => {
+            let lower = stdout.to_ascii_lowercase();
             return Parsed {
+                limit_hit: is_auth_error(&lower),
                 error: Some(format!("invalid agy JSON: {e}")),
                 ..Default::default()
             };
@@ -319,13 +334,14 @@ fn parse_agy(stdout: &str) -> Parsed {
     let limit_hit = !is_success
         && (limit_source.contains("quota")
             || limit_source.contains("resource_exhausted")
-            || limit_source.contains("rate limit"));
+            || limit_source.contains("rate limit")
+            || is_auth_error(&limit_source));
 
     let structured = if is_success && !limit_hit {
         val.get("structured_output")
             .cloned()
             .filter(|v| !v.is_null())
-            .or_else(|| extract_last_json_object(resp_text))
+            .or_else(|| parse_whole_json_object(resp_text))
     } else {
         None
     };
@@ -375,9 +391,11 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
     }
 }
 
-fn is_secret_env(name: &str) -> bool {
+pub(crate) fn is_secret_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    upper.ends_with("_API_KEY") || upper.ends_with("_AUTH_TOKEN")
+    upper.ends_with("_API_KEY")
+        || upper.ends_with("_AUTH_TOKEN")
+        || matches!(upper.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
 }
 
 /// Returns only allowlisted environment variables, always excluding `*_API_KEY` and `*_AUTH_TOKEN`.

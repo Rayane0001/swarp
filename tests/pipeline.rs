@@ -266,3 +266,179 @@ fn protected_reverted_in_every_step_and_blocked_before_merge() {
     assert!(!e2.task().rt.approved);
     assert!(!e2.integration().join(".github/ci.yml").exists());
 }
+
+#[test]
+fn protected_dir_symlink_reverted_cleanly() {
+    let outside = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let paths = relay::state::paths(&r).unwrap();
+    let script = tmp.path().join("fake.sh");
+    let count_file = tmp.path().join("count");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+cat > /dev/null
+case "$RELAY_ROLE" in
+test_author)
+  mkdir -p tests
+  echo 'test -f done.txt' > tests/t.sh
+  printf '{{"status":"SUCCESS","structured_output":{{"status":"done","summary":"s","files_changed":[]}}}}\n'
+  ;;
+implementer)
+  if [ ! -f "{cf}" ]; then
+    touch "{cf}"
+    ln -s "{out}" .github
+    rm -rf tests
+    ln -s "{out}" tests
+  else
+    echo ok > done.txt
+  fi
+  printf '{{"status":"SUCCESS","structured_output":{{"status":"done","summary":"s","files_changed":[]}}}}\n'
+  ;;
+reviewer)
+  printf '{{"status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"s"}}}}\n'
+  ;;
+esac
+"#,
+            cf = count_file.display(),
+            out = outside.path().display(),
+        ),
+    )
+    .unwrap();
+    let mut cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    cfg.models = vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")];
+    cfg.fake_command = Some(format!("sh '{}'", script.display()));
+    let mut t: Task = serde_json::from_value(task_json("T1", &[])).unwrap();
+    t.verify = vec!["sh tests/t.sh".into()];
+    let p = Plan { slug: "demo".into(), tasks: vec![t] };
+    plan::save(&paths, &p).unwrap();
+    let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
+    assert_eq!(pipeline::run_task(&ctx, "T1").unwrap(), TaskResult::Merged);
+    let integ = ctx.paths.wt_root.join("_integration");
+    assert!(!integ.join(".github").exists());
+    assert_eq!(std::fs::read_to_string(integ.join("tests/t.sh")).unwrap(), "test -f done.txt\n");
+}
+
+#[test]
+fn merge_conflict_preserves_tests_and_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    std::fs::write(r.join("shared.txt"), "base\n").unwrap();
+    git(&r, &["add", "shared.txt"]);
+    git(&r, &["commit", "-qm", "add shared"]);
+    let paths = relay::state::paths(&r).unwrap();
+
+    // Case A: conflict on shared.txt, non-conflicting tests/T2.sh must be preserved across reset.
+    let script = tmp.path().join("fake.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat > /dev/null
+case "$RELAY_ROLE" in
+test_author)
+  mkdir -p tests
+  echo 'grep -q t2 shared.txt' > tests/T2.sh
+  printf '{"status":"SUCCESS","structured_output":{"status":"done","summary":"s","files_changed":[]}}\n'
+  ;;
+implementer)
+  echo "t2" >> shared.txt
+  printf '{"status":"SUCCESS","structured_output":{"status":"done","summary":"s","files_changed":[]}}\n'
+  ;;
+reviewer)
+  printf '{"status":"SUCCESS","structured_output":{"verdict":"approve","issues":[],"summary":"s"}}\n'
+  ;;
+arbiter)
+  printf '{"status":"SUCCESS","structured_output":{"action":"block","guidance":"stuck"}}\n'
+  ;;
+esac
+"#,
+    )
+    .unwrap();
+
+    let mut cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    cfg.models = vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")];
+    cfg.fake_command = Some(format!("sh '{}'", script.display()));
+    let mut t2: Task = serde_json::from_value(task_json("T2", &[])).unwrap();
+    t2.tests = vec!["tests/T2.sh".into()];
+    t2.verify = vec!["sh tests/T2.sh".into()];
+    let p = Plan { slug: "demo".into(), tasks: vec![t2] };
+    plan::save(&paths, &p).unwrap();
+
+    let integ = relay::git::ensure_integration(&paths, "demo").unwrap();
+    // Create T2 worktree at initial base BEFORE another task merges shared.txt into integration.
+    let _ = relay::git::task_worktree(&paths, "demo", "T2").unwrap();
+    std::fs::write(integ.join("shared.txt"), "t1\n").unwrap();
+    relay::git::commit_all(&integ, "relay: T1 impl").unwrap();
+
+    let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
+    assert_eq!(pipeline::run_task(&ctx, "T2").unwrap(), TaskResult::Merged);
+    let final_shared = std::fs::read_to_string(integ.join("shared.txt")).unwrap();
+    assert!(final_shared.contains("t1") && final_shared.contains("t2"), "{final_shared}");
+    assert!(integ.join("tests/T2.sh").exists());
+}
+
+#[test]
+fn dispute_after_impl_commit_resets_for_red_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let paths = relay::state::paths(&r).unwrap();
+    let ta_flag = tmp.path().join("ta1");
+    let im_flag = tmp.path().join("im1");
+    let script = tmp.path().join("fake.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+cat > /dev/null
+case "$RELAY_ROLE" in
+test_author)
+  mkdir -p tests
+  if [ ! -f "{ta}" ]; then
+    touch "{ta}"
+    echo 'test -f wrong.txt' > tests/t.sh
+  else
+    echo 'test -f done.txt' > tests/t.sh
+  fi
+  printf '{{"status":"SUCCESS","structured_output":{{"status":"done","summary":"s","files_changed":[]}}}}\n'
+  ;;
+implementer)
+  if [ ! -f "{im}" ]; then
+    touch "{im}"
+    echo ok > done.txt
+    printf '{{"status":"SUCCESS","structured_output":{{"status":"done","summary":"s","files_changed":[]}}}}\n'
+  elif [ ! -f "{im}.disputed" ]; then
+    touch "{im}.disputed"
+    printf '{{"status":"SUCCESS","structured_output":{{"status":"test_disputed","summary":"fix test","files_changed":[]}}}}\n'
+  else
+    echo ok > done.txt
+    printf '{{"status":"SUCCESS","structured_output":{{"status":"done","summary":"s","files_changed":[]}}}}\n'
+  fi
+  ;;
+reviewer)
+  printf '{{"status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"s"}}}}\n'
+  ;;
+arbiter)
+  printf '{{"status":"SUCCESS","structured_output":{{"action":"block","guidance":"stuck"}}}}\n'
+  ;;
+esac
+"#,
+            ta = ta_flag.display(),
+            im = im_flag.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    cfg.models = vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")];
+    cfg.fake_command = Some(format!("sh '{}'", script.display()));
+    let mut t: Task = serde_json::from_value(task_json("T1", &[])).unwrap();
+    t.verify = vec!["sh tests/t.sh".into()];
+    let p = Plan { slug: "demo".into(), tasks: vec![t] };
+    plan::save(&paths, &p).unwrap();
+
+    let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
+    assert_eq!(pipeline::run_task(&ctx, "T1").unwrap(), TaskResult::Merged);
+    assert!(ctx.paths.wt_root.join("_integration/done.txt").exists());
+}

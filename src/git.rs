@@ -166,23 +166,64 @@ pub fn changed(dir: &Path, base: &str) -> Result<Vec<String>> {
     Ok(files.into_iter().collect())
 }
 
+/// Removes any intermediate symlink or non-directory ancestor before `rel`'s final component.
+/// Returns `true` if all intermediate ancestors exist and are real directories.
+fn clear_symlink_ancestors(dir: &Path, rel: &str) -> Result<bool> {
+    let mut cur = dir.to_path_buf();
+    let comps: Vec<_> = Path::new(rel).components().collect();
+    if comps.len() <= 1 {
+        return Ok(true);
+    }
+    for comp in &comps[..comps.len() - 1] {
+        let std::path::Component::Normal(seg) = comp else {
+            bail!("unsafe path component in {rel:?}");
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    std::fs::remove_file(&cur)
+                        .with_context(|| format!("cannot remove {}", cur.display()))?;
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("cannot stat {}", cur.display())),
+        }
+    }
+    Ok(true)
+}
+
 /// Restores `paths` from `base` if present there, or deletes them from index and working tree if new.
 pub fn revert(dir: &Path, base: &str, paths: &[String]) -> Result<()> {
     for rel in paths {
+        let ancestors_real_dirs = clear_symlink_ancestors(dir, rel)?;
         let spec = format!("{base}:{rel}");
-        let in_base = git_raw(dir, ["cat-file", "-e", &spec])?.status.success();
-        if in_base {
+        let type_out = git_raw(dir, ["cat-file", "-t", &spec])?;
+        if type_out.status.success() {
+            let obj_type = String::from_utf8_lossy(&type_out.stdout);
+            if obj_type.trim() == "tree" && ancestors_real_dirs {
+                let full = dir.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&full)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    std::fs::remove_file(&full)
+                        .with_context(|| format!("cannot remove {}", full.display()))?;
+                }
+            }
             git_ok(dir, ["checkout", base, "--", rel])?;
         } else {
             git_raw(dir, ["rm", "-rf", "--cached", "--ignore-unmatch", "--", rel])?;
-            let full = dir.join(rel);
-            if let Ok(meta) = std::fs::symlink_metadata(&full) {
-                if meta.is_dir() {
-                    std::fs::remove_dir_all(&full)
-                        .with_context(|| format!("cannot remove {}", full.display()))?;
-                } else {
-                    std::fs::remove_file(&full)
-                        .with_context(|| format!("cannot remove {}", full.display()))?;
+            if ancestors_real_dirs {
+                let full = dir.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        std::fs::remove_file(&full)
+                            .with_context(|| format!("cannot remove {}", full.display()))?;
+                    } else {
+                        std::fs::remove_dir_all(&full)
+                            .with_context(|| format!("cannot remove {}", full.display()))?;
+                    }
                 }
             }
         }

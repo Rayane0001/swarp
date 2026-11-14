@@ -168,3 +168,313 @@ fn next_reports_step() {
     let v: serde_json::Value = serde_json::from_slice(&e.relay(&["next"]).stdout).unwrap();
     assert_eq!(v, serde_json::json!({"step": "done"}));
 }
+
+#[test]
+fn implementer_retry_does_not_resume_ephemeral_session() {
+    for (prov, bin_name, bad_flag) in [
+        ("claude", "claude", "--resume"),
+        ("agy", "agy", "--conversation"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let cfg_dir = tmp.path().join("xdg-config/relay");
+        let cache_dir = tmp.path().join("xdg-cache/relay");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        if prov == "agy" {
+            std::fs::write(
+                cache_dir.join("agy-usage.json"),
+                include_str!("fixtures/agy_usage.json"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                "max_attempts = 2\n\
+                 [[models]]\nid = \"m\"\nprovider = \"{prov}\"\nmodel = \"m\"\ntier = 2\nfamily = \"f\"\npool = \"Gemini Models\"\n"
+            ),
+        )
+        .unwrap();
+
+        let impl_count = tmp.path().join("impl_count");
+        let script = if prov == "claude" {
+            format!(
+                r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "{bad_flag}" ]; then
+    printf '{{"type":"result","is_error":true,"result":"No conversation found"}}\n'
+    exit 1
+  fi
+done
+case "$*" in
+  *Edit,Write,Bash*)
+    if [ ! -f "{ic}" ]; then
+      touch "{ic}"
+    else
+      echo ok > done.txt
+    fi
+    printf '{{"type":"result","is_error":false,"session_id":"s-impl-1","structured_output":{{"status":"done","summary":"ok","files_changed":[]}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0}}}}\n'
+    ;;
+  *)
+    printf '{{"type":"result","is_error":false,"session_id":"s-rev","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0}}}}\n'
+    ;;
+esac
+"#,
+                ic = impl_count.display()
+            )
+        } else {
+            format!(
+                r#"#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "{bad_flag}" ]; then
+    printf '{{"conversation_id":"00000000-0000-4000-8000-000000000001","status":"ERROR","response":"conversation not found"}}\n'
+    exit 1
+  fi
+done
+case "$*" in
+  *"--agent relay-reader"*)
+    printf '{{"conversation_id":"00000000-0000-4000-8000-000000000002","status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n'
+    ;;
+  *)
+    if [ ! -f "{ic}" ]; then
+      touch "{ic}"
+    else
+      echo ok > done.txt
+    fi
+    printf '{{"conversation_id":"00000000-0000-4000-8000-000000000001","status":"SUCCESS","structured_output":{{"status":"done","summary":"ok","files_changed":[]}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n'
+    ;;
+esac
+"#,
+                ic = impl_count.display()
+            )
+        };
+        let cli_bin = bin_dir.join(bin_name);
+        std::fs::write(&cli_bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let r = repo(tmp.path());
+        let mut t = task_json("T1", &[]);
+        t["kind"] = serde_json::json!("mechanical");
+        t["tests"] = serde_json::json!([]);
+        let file = tmp.path().join("plan.json");
+        std::fs::write(&file, plan_json(vec![t]).to_string()).unwrap();
+
+        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let imp = Command::new(bin())
+            .current_dir(&r)
+            .args(["plan", "import", file.to_str().unwrap()])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .output()
+            .unwrap();
+        assert!(imp.status.success(), "{}", err(&imp));
+
+        let run = Command::new(bin())
+            .current_dir(&r)
+            .args(["run", "--host", prov])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .env("PATH", path_env)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(0), "{prov}: {}", err(&run));
+    }
+}
+
+#[test]
+fn missing_cli_and_logged_out_cli_rerouted() {
+    let make_exec = |path: &Path, body: &str| {
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+
+    let claude_script = r#"#!/bin/sh
+case "$*" in
+  *Edit,Write,Bash*)
+    echo ok > done.txt
+    printf '{"type":"result","is_error":false,"session_id":"s1","structured_output":{"status":"done","summary":"ok","files_changed":[]},"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0}}\n'
+    ;;
+  *)
+    printf '{"type":"result","is_error":false,"session_id":"s2","structured_output":{"verdict":"approve","issues":[],"summary":"ok"},"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0}}\n'
+    ;;
+esac
+"#;
+
+    // Subcase A: agy missing from PATH, claude available.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let cfg_dir = tmp.path().join("xdg-config/relay");
+        let cache_dir = tmp.path().join("xdg-cache/relay");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        make_exec(&bin_dir.join("claude"), claude_script);
+
+        let r = repo(tmp.path());
+        let mut t = task_json("T1", &[]);
+        t["kind"] = serde_json::json!("mechanical");
+        t["tests"] = serde_json::json!([]);
+        let file = tmp.path().join("plan.json");
+        std::fs::write(&file, plan_json(vec![t]).to_string()).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        assert!(
+            Command::new(bin())
+                .current_dir(&r)
+                .args(["plan", "import", file.to_str().unwrap()])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+                .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let run = Command::new(bin())
+            .current_dir(&r)
+            .args(["run", "--host", "claude"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(0), "missing agy: {}", err(&run));
+    }
+
+    // Subcase B: agy on PATH but logged out -> paused and rerouted to claude without burning attempts.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let cfg_dir = tmp.path().join("xdg-config/relay");
+        let cache_dir = tmp.path().join("xdg-cache/relay");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("agy-usage.json"), include_str!("fixtures/agy_usage.json")).unwrap();
+        make_exec(&bin_dir.join("claude"), claude_script);
+        make_exec(
+            &bin_dir.join("agy"),
+            "#!/bin/sh\nprintf '{\"status\":\"ERROR\",\"response\":\"Not logged in · Please run /login\"}\\n'\nexit 1\n",
+        );
+
+        let r = repo(tmp.path());
+        let mut t = task_json("T1", &[]);
+        t["kind"] = serde_json::json!("mechanical");
+        t["tests"] = serde_json::json!([]);
+        let file = tmp.path().join("plan.json");
+        std::fs::write(&file, plan_json(vec![t]).to_string()).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        assert!(
+            Command::new(bin())
+                .current_dir(&r)
+                .args(["plan", "import", file.to_str().unwrap()])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+                .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let run = Command::new(bin())
+            .current_dir(&r)
+            .args(["run", "--host", "claude"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(0), "logged out agy: {}", err(&run));
+        let p: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(r.join(".relay/plan.json")).unwrap()).unwrap();
+        assert_eq!(p["tasks"][0]["rt"]["attempts"], 0);
+    }
+
+    // Subcase C: exhausted quota window resets -> relay run wakes and completes instead of looping 60s.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        let cfg_dir = tmp.path().join("xdg-config/relay");
+        let cache_dir = tmp.path().join("xdg-cache/relay");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[[models]]\nid = \"c\"\nprovider = \"claude\"\nmodel = \"sonnet\"\ntier = 2\nfamily = \"claude\"\npool = \"claude\"\n",
+        )
+        .unwrap();
+        let now = relay::state::now();
+        std::fs::write(
+            cache_dir.join("claude-usage.json"),
+            serde_json::json!({
+                "at": now,
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 100, "resets_at": now + 2},
+                    "seven_day": {"used_percentage": 10, "resets_at": now + 3600}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        make_exec(&bin_dir.join("claude"), claude_script);
+
+        let r = repo(tmp.path());
+        let mut t = task_json("T1", &[]);
+        t["kind"] = serde_json::json!("mechanical");
+        t["tests"] = serde_json::json!([]);
+        let file = tmp.path().join("plan.json");
+        std::fs::write(&file, plan_json(vec![t]).to_string()).unwrap();
+
+        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        assert!(
+            Command::new(bin())
+                .current_dir(&r)
+                .args(["plan", "import", file.to_str().unwrap()])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+                .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let t0 = Instant::now();
+        let run = Command::new(bin())
+            .current_dir(&r)
+            .args(["run", "--host", "claude"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(0), "reset unblocks: {}", err(&run));
+        assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+    }
+}

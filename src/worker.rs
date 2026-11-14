@@ -382,7 +382,13 @@ pub fn call_with_guard(
                 {
                     cleanup_agy_session(cfg, id);
                 }
-                limit_hit = parsed.limit_hit;
+                let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                let stderr_unavail = (!out.status.success() || parsed.error.is_some())
+                    && (provider::is_auth_error(&stderr_lower)
+                        || stderr_lower.contains("usage limit")
+                        || stderr_lower.contains("rate limit")
+                        || stderr_lower.contains("resource_exhausted"));
+                limit_hit = parsed.limit_hit || stderr_unavail;
 
                 if limit_hit {
                     failed = parsed.error.clone().or_else(|| Some("limit hit".into()));
@@ -407,6 +413,7 @@ pub fn call_with_guard(
             Err(e) => {
                 let msg = format!("spawn: {e}");
                 let _ = std::fs::write(&out_path, format!("{msg}\n"));
+                limit_hit = true;
                 failed = Some(msg);
             }
         }
