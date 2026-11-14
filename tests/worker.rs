@@ -343,3 +343,15 @@ fn call_with_guard_uses_explicit_guard_bin() {
     let hooks = std::fs::read_to_string(e.p.repo.join(".agents/hooks.json")).unwrap();
     assert!(hooks.contains("'/custom/bin/relay-guard' guard --format agy"), "{hooks}");
 }
+
+#[test]
+fn agy_agents_include_finish_tool() {
+    let e = env("");
+    worker::setup_agy(&e.p.repo, std::path::Path::new("relay")).unwrap();
+    let agents = e.p.repo.join(".agents/agents");
+    let worker_md = std::fs::read_to_string(agents.join("relay-worker.md")).unwrap();
+    let reader_md = std::fs::read_to_string(agents.join("relay-reader.md")).unwrap();
+    assert!(worker_md.contains("finish"), "relay-worker.md must allow finish tool:\n{worker_md}");
+    assert!(reader_md.contains("finish"), "relay-reader.md must allow finish tool:\n{reader_md}");
+    assert!(!reader_md.contains("run_command") && !reader_md.contains("write_file") && !reader_md.contains("edit_file"));
+}

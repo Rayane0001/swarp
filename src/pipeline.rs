@@ -363,6 +363,14 @@ fn revert_protected(ctx: &Ctx, wt: &Path, base: &str) -> Result<Vec<String>> {
     Ok(reverted)
 }
 
+fn revert_since(wt: &Path, base: &str) -> Result<()> {
+    let changed = git::changed(wt, base)?;
+    if !changed.is_empty() {
+        git::revert(wt, base, &changed)?;
+    }
+    Ok(())
+}
+
 fn step_write_tests(
     ctx: &Ctx,
     wt: &Path,
@@ -405,6 +413,7 @@ fn step_write_tests(
     }
 
     if let Some(reason) = call_res.outcome.failed {
+        revert_since(wt, &call_base)?;
         fail_tests(ctx, &task.id, reason)?;
         return Ok(true);
     }
@@ -416,6 +425,7 @@ fn step_write_tests(
             .and_then(|v| v.as_str())
             .unwrap_or("test author blocked")
             .to_string();
+        revert_since(wt, &call_base)?;
         fail_tests(ctx, &task.id, summary)?;
         return Ok(true);
     }
@@ -423,6 +433,7 @@ fn step_write_tests(
     let changed_after = git::changed(wt, &call_base)?;
     let missing = tests_exist(wt, task, &changed_after);
     if !missing.is_empty() {
+        revert_since(wt, &call_base)?;
         fail_tests(ctx, &task.id, format!("missing test paths: {}", missing.join(", ")))?;
         return Ok(true);
     }
@@ -438,6 +449,7 @@ fn step_write_tests(
     let red = gates::run(wt, &task.verify, ctx.cfg.gate_timeout_s);
     revert_protected(ctx, wt, base_sha)?;
     if red.ok {
+        revert_since(wt, &call_base)?;
         fail_tests(ctx, &task.id, "tests pass before implementation".to_string())?;
         return Ok(true);
     }
@@ -743,7 +755,7 @@ fn step_arbitrate(
         .to_string();
 
     if matches!(action, "retry" | "tests") {
-        let next_status = if action == "retry" {
+        let next_status = if action == "retry" && task.rt.status != Status::Tests {
             Status::Impl
         } else {
             Status::Tests

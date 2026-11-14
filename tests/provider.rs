@@ -257,3 +257,41 @@ fn agy_parses_leading_json_before_duplicate_and_prose() {
     assert!(p.structured.is_none());
     assert_eq!(p.error.as_deref(), Some("missing structured_output"));
 }
+
+#[test]
+fn claude_parses_result_json_when_structured_output_absent_on_tool_use() {
+    let real_with_structured = r#"{"duration_api_ms":5865,"stop_reason":"tool_use","session_id":"0d9c24cf-3e0b-457c-ad40-bb8b66fa3549","total_cost_usd":0.1401712,"usage":{"input_tokens":6,"cache_creation_input_tokens":15191,"cache_read_input_tokens":29196,"output_tokens":639},"permission_denials":[],"is_error":false,"num_turns":6,"subtype":"success","api_error_status":null,"result":"{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"calc.sh\"]}","structured_output":{"status":"done","summary":"ok","files_changed":["calc.sh"]},"type":"result"}"#;
+    let p = provider::parse(Provider::Claude, real_with_structured);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+
+    let tool_use_no_structured = r#"{"duration_api_ms":5865,"stop_reason":"tool_use","session_id":"0d9c24cf-3e0b-457c-ad40-bb8b66fa3549","total_cost_usd":0.14,"usage":{"input_tokens":6,"cache_read_input_tokens":29196,"output_tokens":639},"is_error":false,"num_turns":6,"subtype":"success","api_error_status":null,"result":"{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"calc.sh\"]}","structured_output":null,"type":"result"}"#;
+    let p = provider::parse(Provider::Claude, tool_use_no_structured);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "calc.sh");
+
+    let tool_use_prose_no_structured = r#"{"stop_reason":"tool_use","session_id":"s1","is_error":false,"subtype":"success","result":"Stopped mid-tool without JSON","type":"result"}"#;
+    let p = provider::parse(Provider::Claude, tool_use_prose_no_structured);
+    assert!(p.structured.is_none());
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+}
+
+#[test]
+fn agy_argv_disables_slash_commands_and_effort_fallback() {
+    let mut c = cfg();
+    let a = argv(&c, "agy-hydrogen", Effort::High, false, None);
+    assert!(a.contains(&"--disable-slash-commands".into()), "{a:?}");
+
+    c.models.push(relay::config::ModelCfg {
+        id: "agy-no-effort".into(),
+        provider: Provider::Agy,
+        model: "gemini-custom".into(),
+        tier: 2,
+        family: "gemini".into(),
+        pool: "Gemini Models".into(),
+    });
+    let b = argv(&c, "agy-no-effort", Effort::Medium, true, None);
+    assert_eq!(after(&b, "--model"), "gemini-custom");
+    assert_eq!(after(&b, "--effort"), "medium");
+}

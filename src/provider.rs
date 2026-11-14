@@ -143,7 +143,12 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
                 "json".into(),
                 "--json-schema".into(),
                 spec.schema.into(),
+                "--disable-slash-commands".into(),
             ];
+            if !effort_in_model {
+                args.push("--effort".into());
+                args.push(effort_str.into());
+            }
             if let Some(id) = spec.resume {
                 args.push("--conversation".into());
                 args.push(id.into());
@@ -232,6 +237,7 @@ fn parse_claude(stdout: &str) -> Parsed {
         obj.get("structured_output")
             .cloned()
             .filter(|v| !v.is_null())
+            .or_else(|| parse_leading_json_object(result_text))
     } else {
         None
     };

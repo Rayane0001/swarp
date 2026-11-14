@@ -50,14 +50,14 @@ pub fn setup_agy(wt: &Path, self_bin: &Path) -> Result<()> {
 ---
 name: relay-worker
 description: Relay worker agent
-tools: [read_file, edit_file, write_file, run_command]
+tools: [read_file, edit_file, write_file, run_command, finish]
 ---
 ";
     let reader_md = "\
 ---
 name: relay-reader
 description: Relay read-only agent
-tools: [read_file]
+tools: [read_file, finish]
 ---
 ";
     std::fs::write(agents_dir.join("relay-worker.md"), worker_md)

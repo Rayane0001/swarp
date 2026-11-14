@@ -442,3 +442,72 @@ esac
     assert_eq!(pipeline::run_task(&ctx, "T1").unwrap(), TaskResult::Merged);
     assert!(ctx.paths.wt_root.join("_integration/done.txt").exists());
 }
+
+#[test]
+fn failed_test_author_reverts_uncommitted_tests_and_arbiter_retry_stays_in_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let paths = relay::state::paths(&r).unwrap();
+    let log = tmp.path().join("calls.log");
+    let ta_count = tmp.path().join("ta_count");
+    let script = tmp.path().join("fake.sh");
+    // Reproduces the real e2e failure: test_author writes tests/t.sh but omits required JSON fields
+    // ("status", "files_changed"), repeated 4 turns, then arbiter returns "retry".
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+cat > /dev/null
+echo "$RELAY_ROLE" >> "{log}"
+case "$RELAY_ROLE" in
+test_author)
+  n=0
+  [ -f "{tc}" ] && n=$(cat "{tc}")
+  n=$((n + 1))
+  echo "$n" > "{tc}"
+  mkdir -p tests
+  echo 'test -f done.txt' > tests/t.sh
+  if [ "$n" -le 2 ]; then
+    printf '{{"conversation_id":"33f4bb5b-00fa-4404-8781-4fe82bb245c6","status":"SUCCESS","response":"{{\\"summary\\": \\"Wrote tests/t.sh\\"}}\\n{{\\"summary\\": \\"Wrote tests/t.sh\\"}}\\n","num_turns":4,"usage":{{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0}}}}\n'
+  else
+    printf '{{"conversation_id":"33f4bb5b-00fa-4404-8781-4fe82bb245c6","status":"SUCCESS","structured_output":{{"status":"done","summary":"Wrote tests/t.sh","files_changed":["tests/t.sh"]}},"usage":{{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0}}}}\n'
+  fi
+  ;;
+arbiter)
+  printf '{{"conversation_id":"ced50b88-6ad2-44ec-bf7f-f50e21ffc220","status":"SUCCESS","structured_output":{{"action":"retry","guidance":"Try writing the tests again with the required schema."}}}}\n'
+  ;;
+implementer)
+  [ -f tests/t.sh ] || {{ echo "tests missing" >&2; exit 1; }}
+  echo ok > done.txt
+  printf '{{"conversation_id":"0d9c24cf-3e0b-457c-ad40-bb8b66fa3549","status":"SUCCESS","structured_output":{{"status":"done","summary":"ok","files_changed":["done.txt"]}}}}\n'
+  ;;
+reviewer)
+  printf '{{"conversation_id":"r1","status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}}}}\n'
+  ;;
+esac
+"#,
+            log = log.display(),
+            tc = ta_count.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    cfg.max_attempts = 2;
+    cfg.models = vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")];
+    cfg.fake_command = Some(format!("sh '{}'", script.display()));
+    let mut t: Task = serde_json::from_value(task_json("T1", &[])).unwrap();
+    t.verify = vec!["sh tests/t.sh".into()];
+    let p = Plan { slug: "demo".into(), tasks: vec![t] };
+    plan::save(&paths, &p).unwrap();
+
+    let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
+    assert_eq!(pipeline::run_task(&ctx, "T1").unwrap(), TaskResult::Merged);
+    let calls: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(calls, ["test_author", "test_author", "arbiter", "test_author", "implementer", "reviewer"]);
+    assert!(!ctx.paths.dir.join("journal.md").exists() || !std::fs::read_to_string(ctx.paths.dir.join("journal.md")).unwrap().contains("edited protected paths"));
+}

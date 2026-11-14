@@ -83,3 +83,24 @@ fn reviewer_gets_diff_path_not_diff() {
     assert!(p.ends_with("\nDiff: .relay/runs/T1/review-1.diff"), "{p}");
     assert!(!p.contains("Feedback:"));
 }
+
+#[test]
+fn prompts_state_required_schema_fields() {
+    let t = task();
+    let ta = prompts::prompt(Role::TestAuthor, &t, None);
+    for key in ["status", "done", "blocked", "summary", "files_changed"] {
+        assert!(ta.contains(key), "test_author prompt missing {key}:\n{ta}");
+    }
+    let im = prompts::prompt(Role::Implementer, &t, None);
+    for key in ["status", "done", "blocked", "test_disputed", "summary", "files_changed"] {
+        assert!(im.contains(key), "implementer prompt missing {key}:\n{im}");
+    }
+    let rv = prompts::prompt(Role::Reviewer, &t, Some("d.diff"));
+    for key in ["verdict", "approve", "changes", "issues", "severity", "file", "note", "summary"] {
+        assert!(rv.contains(key), "reviewer prompt missing {key}:\n{rv}");
+    }
+    let ar = prompts::prompt(Role::Arbiter, &t, Some("fb"));
+    for key in ["action", "retry", "tests", "block", "guidance"] {
+        assert!(ar.contains(key), "arbiter prompt missing {key}:\n{ar}");
+    }
+}
