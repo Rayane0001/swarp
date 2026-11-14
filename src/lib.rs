@@ -1,4 +1,6 @@
 pub mod config;
+pub mod gates;
+pub mod git;
 pub mod guard;
 pub mod plan;
 pub mod provider;

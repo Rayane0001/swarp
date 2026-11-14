@@ -198,11 +198,10 @@ fn read_agy(dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
         }
     }
 
-    let Ok(out) = Command::new("agy")
-        .args(["-p", "/usage", "--output-format", "json"])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let mut cmd = Command::new("agy");
+    cmd.args(["-p", "/usage", "--output-format", "json"])
+        .stdin(Stdio::null());
+    let Ok(Some(out)) = crate::gates::output_timeout(cmd, 60) else {
         return HashMap::new();
     };
     if !out.status.success() {

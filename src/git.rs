@@ -1,0 +1,247 @@
+//! Git worktree, diff, revert, commit, and integration-branch merge helpers.
+
+use crate::state::Paths;
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Merge {
+    Done,
+    Conflict,
+}
+
+fn git_raw<I, S>(dir: &Path, args: I) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .context("failed to spawn git")
+}
+
+fn git_ok<I, S>(dir: &Path, args: I) -> Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let out = git_raw(dir, args)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git failed: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
+    let ref_name = format!("refs/heads/{branch}");
+    let out = git_raw(repo, ["show-ref", "--verify", "--quiet", &ref_name])?;
+    Ok(out.status.success())
+}
+
+/// Ensures `<wt_root>/_integration` exists on `relay/<slug>` branched from main checkout's HEAD.
+/// Refuses if the main checkout has tracked uncommitted changes on first creation.
+pub fn ensure_integration(p: &Paths, slug: &str) -> Result<PathBuf> {
+    let wt = p.wt_root.join("_integration");
+    if wt.exists() {
+        return Ok(wt);
+    }
+
+    let dirty = git_ok(&p.repo, ["status", "--porcelain", "--untracked-files=no"])?;
+    if !dirty.trim().is_empty() {
+        bail!("commit or stash your changes first");
+    }
+
+    std::fs::create_dir_all(&p.wt_root)
+        .with_context(|| format!("cannot create {}", p.wt_root.display()))?;
+
+    let branch = format!("relay/{slug}");
+    if branch_exists(&p.repo, &branch)? {
+        git_ok(
+            &p.repo,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                wt.as_os_str(),
+                OsStr::new(&branch),
+            ],
+        )?;
+    } else {
+        git_ok(
+            &p.repo,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new(&branch),
+                wt.as_os_str(),
+                OsStr::new("HEAD"),
+            ],
+        )?;
+    }
+
+    Ok(wt)
+}
+
+/// Ensures `<wt_root>/<task>` exists on `relay/<slug>/<task>` and returns `(path, base_sha)`
+/// where `base_sha` is the merge-base with `relay/<slug>`.
+pub fn task_worktree(p: &Paths, slug: &str, task: &str) -> Result<(PathBuf, String)> {
+    let wt = p.wt_root.join(task);
+    let int_branch = format!("relay/{slug}");
+    let task_branch = task_branch(slug, task);
+
+    if !wt.exists() {
+        std::fs::create_dir_all(&p.wt_root)
+            .with_context(|| format!("cannot create {}", p.wt_root.display()))?;
+        if branch_exists(&p.repo, &task_branch)? {
+            git_ok(
+                &p.repo,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("add"),
+                    wt.as_os_str(),
+                    OsStr::new(&task_branch),
+                ],
+            )?;
+        } else {
+            git_ok(
+                &p.repo,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("add"),
+                    OsStr::new("-b"),
+                    OsStr::new(&task_branch),
+                    wt.as_os_str(),
+                    OsStr::new(&int_branch),
+                ],
+            )?;
+        }
+    }
+
+    let base = git_ok(&wt, ["merge-base", "HEAD", &int_branch])?;
+    Ok((wt, base.trim().to_string()))
+}
+
+fn collect_z_paths(bytes: &[u8], out: &mut BTreeSet<String>) {
+    for part in bytes.split(|&b| b == 0) {
+        if !part.is_empty() {
+            out.insert(String::from_utf8_lossy(part).into_owned());
+        }
+    }
+}
+
+/// Lists all files changed relative to `base`: committed, staged, unstaged, and untracked.
+pub fn changed(dir: &Path, base: &str) -> Result<Vec<String>> {
+    let mut files = BTreeSet::new();
+    let wt_diff = git_raw(dir, ["diff", "--name-only", "-z", base])?;
+    if !wt_diff.status.success() {
+        bail!("git diff failed: {}", String::from_utf8_lossy(&wt_diff.stderr).trim());
+    }
+    collect_z_paths(&wt_diff.stdout, &mut files);
+
+    let cached_diff = git_raw(dir, ["diff", "--cached", "--name-only", "-z", base])?;
+    if !cached_diff.status.success() {
+        bail!(
+            "git diff --cached failed: {}",
+            String::from_utf8_lossy(&cached_diff.stderr).trim()
+        );
+    }
+    collect_z_paths(&cached_diff.stdout, &mut files);
+
+    let untracked = git_raw(dir, ["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !untracked.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&untracked.stderr).trim()
+        );
+    }
+    collect_z_paths(&untracked.stdout, &mut files);
+
+    Ok(files.into_iter().collect())
+}
+
+/// Restores `paths` from `base` if present there, or deletes them from index and working tree if new.
+pub fn revert(dir: &Path, base: &str, paths: &[String]) -> Result<()> {
+    for rel in paths {
+        let spec = format!("{base}:{rel}");
+        let in_base = git_raw(dir, ["cat-file", "-e", &spec])?.status.success();
+        if in_base {
+            git_ok(dir, ["checkout", base, "--", rel])?;
+        } else {
+            git_raw(dir, ["rm", "-rf", "--cached", "--ignore-unmatch", "--", rel])?;
+            let full = dir.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                if meta.is_dir() {
+                    std::fs::remove_dir_all(&full)
+                        .with_context(|| format!("cannot remove {}", full.display()))?;
+                } else {
+                    std::fs::remove_file(&full)
+                        .with_context(|| format!("cannot remove {}", full.display()))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stages all changes and commits them; returns `false` if there was nothing to commit.
+pub fn commit_all(dir: &Path, msg: &str) -> Result<bool> {
+    git_ok(dir, ["add", "-A"])?;
+    let status = git_ok(dir, ["status", "--porcelain"])?;
+    if status.trim().is_empty() {
+        return Ok(false);
+    }
+    git_ok(dir, ["commit", "-qm", msg])?;
+    Ok(true)
+}
+
+/// Returns `git diff -U3 <base>..HEAD`.
+pub fn diff(dir: &Path, base: &str) -> Result<String> {
+    let range = format!("{base}..HEAD");
+    git_ok(dir, ["diff", "-U3", &range])
+}
+
+/// Merges `branch` into the integration worktree with `--no-ff`, aborting cleanly on conflict.
+pub fn merge(integration: &Path, branch: &str, msg: &str) -> Result<Merge> {
+    let out = git_raw(integration, ["merge", "--no-ff", "-m", msg, branch])?;
+    if out.status.success() {
+        return Ok(Merge::Done);
+    }
+    let merge_head = git_raw(integration, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
+    if merge_head.status.success() {
+        git_ok(integration, ["merge", "--abort"])?;
+        return Ok(Merge::Conflict);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    bail!("git merge failed: {} {}", stdout.trim(), stderr.trim());
+}
+
+/// Removes the task worktree `<wt_root>/<task>` if it exists.
+pub fn remove_worktree(p: &Paths, task: &str) -> Result<()> {
+    let wt = p.wt_root.join(task);
+    if !wt.exists() {
+        return Ok(());
+    }
+    git_ok(
+        &p.repo,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("remove"),
+            OsStr::new("--force"),
+            wt.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Task branches live outside `relay/` because git cannot hold both `relay/<slug>` and `relay/<slug>/<task>`.
+pub fn task_branch(slug: &str, task: &str) -> String {
+    format!("relay-task/{slug}/{task}")
+}
