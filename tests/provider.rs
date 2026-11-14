@@ -1,0 +1,167 @@
+use relay::config::{Config, Provider};
+use relay::provider::{self, CallSpec, Effort};
+use std::path::Path;
+
+fn cfg() -> Config {
+    toml::from_str(relay::config::DEFAULTS).unwrap()
+}
+
+fn argv(c: &Config, id: &str, effort: Effort, read_only: bool, resume: Option<&str>) -> Vec<String> {
+    let m = c.models.iter().find(|m| m.id == id).unwrap();
+    provider::argv(&CallSpec {
+        model: m,
+        effort,
+        prompt: "P",
+        schema: "{}",
+        resume,
+        read_only,
+        guard_bin: Path::new("/x/a & b/relay"),
+    })
+}
+
+fn after<'a>(a: &'a [String], flag: &str) -> &'a str {
+    let i = a.iter().position(|x| x == flag).unwrap_or_else(|| panic!("{flag} missing in {a:?}"));
+    &a[i + 1]
+}
+
+#[test]
+fn claude_argv_bare() {
+    let c = cfg();
+    let a = argv(&c, "claude-opus", Effort::High, false, None);
+    assert_eq!(&a[..3], &["claude", "-p", "P"]);
+    assert!(a.contains(&"--strict-mcp-config".into()));
+    assert!(a.contains(&"--disable-slash-commands".into()));
+    assert!(!a.contains(&"--bare".into()));
+    assert_eq!(after(&a, "--model"), "opus");
+    assert_eq!(after(&a, "--effort"), "high");
+    assert_eq!(after(&a, "--output-format"), "json");
+    assert_eq!(after(&a, "--json-schema"), "{}");
+    assert_eq!(after(&a, "--setting-sources"), "");
+    let mcp: serde_json::Value = serde_json::from_str(after(&a, "--mcp-config")).unwrap();
+    assert_eq!(mcp, serde_json::json!({"mcpServers": {}}));
+    let s: serde_json::Value = serde_json::from_str(after(&a, "--settings")).unwrap();
+    let h = &s["hooks"]["PreToolUse"][0];
+    assert_eq!(h["matcher"], "*");
+    assert_eq!(h["hooks"][0]["type"], "command");
+    assert_eq!(h["hooks"][0]["command"], "'/x/a & b/relay' guard --format claude");
+    assert!(!a.contains(&"--resume".into()));
+}
+
+#[test]
+fn agy_effort_in_slug() {
+    let c = cfg();
+    let a = argv(&c, "agy-hydrogen", Effort::High, false, None);
+    assert_eq!(&a[..3], &["agy", "-p", "P"]);
+    assert_eq!(after(&a, "--model"), "gemini-4-hydrogen-high");
+    assert_eq!(after(&a, "--agent"), "relay-worker");
+    assert_eq!(after(&a, "--output-format"), "json");
+    assert_eq!(after(&a, "--json-schema"), "{}");
+    assert!(!a.contains(&"--effort".into()));
+    let a = argv(&c, "agy-argon", Effort::Medium, false, None);
+    assert_eq!(after(&a, "--model"), "gemini-4-argon-medium");
+}
+
+#[test]
+fn read_only_tools() {
+    let c = cfg();
+    assert_eq!(after(&argv(&c, "claude-sonnet", Effort::High, true, None), "--allowedTools"), "Read,Glob,Grep");
+    assert_eq!(
+        after(&argv(&c, "claude-sonnet", Effort::High, false, None), "--allowedTools"),
+        "Read,Glob,Grep,Edit,Write,Bash"
+    );
+    assert_eq!(after(&argv(&c, "agy-hydrogen", Effort::High, true, None), "--agent"), "relay-reader");
+}
+
+#[test]
+fn resume_flags() {
+    let c = cfg();
+    assert_eq!(after(&argv(&c, "claude-opus", Effort::High, false, Some("s1")), "--resume"), "s1");
+    assert_eq!(after(&argv(&c, "agy-opus", Effort::High, false, Some("c1")), "--conversation"), "c1");
+}
+
+#[test]
+fn no_bypass_flags() {
+    let c = cfg();
+    for m in &c.models {
+        for ro in [true, false] {
+            for e in [Effort::Medium, Effort::High] {
+                let a = argv(&c, &m.id, e, ro, Some("r"));
+                let j = a.join(" ");
+                for bad in ["dangerously", "yolo", "bypassPermissions"] {
+                    assert!(!j.contains(bad), "{}: {bad} in {j}", m.id);
+                }
+                for w in &a {
+                    for bad in ["low", "xhigh", "max"] {
+                        assert!(w != bad && !w.ends_with(&format!("-{bad}")), "{}: effort {bad} in {j}", m.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn parse_fixtures() {
+    let p = provider::parse(Provider::Claude, include_str!("fixtures/claude_result.json"));
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(p.session.as_deref(), Some("6c1f0e8e-2b9a-4b8e-9d55-0d3c1a2b4c5d"));
+    assert_eq!((p.input_tokens, p.output_tokens, p.cache_read_tokens), (4, 38, 15210));
+    assert_eq!(p.cost_usd, Some(0.0712));
+    assert!(!p.limit_hit);
+    assert!(p.error.is_none());
+
+    let p = provider::parse(Provider::Agy, include_str!("fixtures/agy_result.json"));
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "ok");
+    assert_eq!(p.session.as_deref(), Some("8f4dd4fd-7a05-47d8-95e5-1091a5debbd9"));
+    assert_eq!((p.input_tokens, p.output_tokens, p.cache_read_tokens), (9688, 53, 0));
+    assert_eq!(p.cost_usd, None);
+    assert!(!p.limit_hit);
+}
+
+#[test]
+fn limit_detection() {
+    let p = provider::parse(Provider::Claude, include_str!("fixtures/claude_limit.json"));
+    assert!(p.limit_hit);
+    assert!(p.structured.is_none());
+    assert!(p.error.is_some());
+    assert_eq!(p.session.as_deref(), Some("6c1f0e8e-2b9a-4b8e-9d55-0d3c1a2b4c5e"));
+    let p = provider::parse(Provider::Agy, include_str!("fixtures/agy_limit.json"));
+    assert!(p.limit_hit);
+    assert!(p.structured.is_none());
+    let p = provider::parse(
+        Provider::Claude,
+        r#"{"type":"result","is_error":true,"api_error_status":null,"result":"Rate limit exceeded"}"#,
+    );
+    assert!(p.limit_hit);
+    let p = provider::parse(Provider::Agy, r#"{"status":"ERROR","response":"tool failed"}"#);
+    assert!(!p.limit_hit);
+    assert!(p.error.is_some());
+}
+
+#[test]
+fn garbage_output() {
+    for prov in [Provider::Claude, Provider::Agy] {
+        let p = provider::parse(prov, "panic: boom");
+        assert!(p.structured.is_none());
+        assert!(p.error.is_some());
+        assert!(!p.limit_hit);
+    }
+}
+
+#[test]
+fn env_strips_keys() {
+    unsafe {
+        std::env::set_var("ANTHROPIC_API_KEY", "x");
+        std::env::set_var("FOO_API_KEY", "x");
+        std::env::set_var("FOO_AUTH_TOKEN", "x");
+        std::env::set_var("GH_TOKEN", "x");
+    }
+    let mut c = cfg();
+    c.env_allow.extend(["ANTHROPIC_API_KEY", "FOO_API_KEY", "FOO_AUTH_TOKEN"].map(String::from));
+    let env = provider::env(&c);
+    let has = |k: &str| env.iter().any(|(n, _)| n == k);
+    for k in ["ANTHROPIC_API_KEY", "FOO_API_KEY", "FOO_AUTH_TOKEN", "GH_TOKEN"] {
+        assert!(!has(k), "{k} leaked");
+    }
+    assert!(has("PATH"));
+}
