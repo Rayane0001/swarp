@@ -112,10 +112,65 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Cmd::Quota => run_quota(),
+        Cmd::Statusline { chain } => {
+            run_statusline(chain.as_deref());
+            ExitCode::SUCCESS
+        }
         _ => {
             eprintln!("not implemented");
             ExitCode::from(1)
         }
+    }
+}
+
+fn run_quota() -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let paths = match relay::state::paths(&cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return ExitCode::from(2);
+        }
+    };
+    let cfg = match relay::config::load(&paths.repo) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return ExitCode::from(2);
+        }
+    };
+    let view = relay::quota::read_all(&cfg, &paths);
+    print!("{}", relay::quota::format_view(&view));
+    ExitCode::SUCCESS
+}
+
+fn run_statusline(chain: Option<&str>) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let mut input = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut input);
+    relay::quota::record_claude_statusline(&input);
+
+    if let Some(cmd) = chain
+        && let Ok(mut child) = Command::new("sh")
+            .args(["-c", cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&input);
+        }
+        let _ = child.wait();
     }
 }
 
