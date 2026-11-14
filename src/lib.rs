@@ -8,5 +8,6 @@ pub mod prompts;
 pub mod provider;
 pub mod quota;
 pub mod router;
+pub mod scheduler;
 pub mod state;
 pub mod worker;

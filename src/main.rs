@@ -112,6 +112,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Cmd::Next => run_next(),
+        Cmd::Run { parallel, host } => run_scheduler(parallel, host),
+        Cmd::Approve { task } => run_control(|cwd| relay::scheduler::approve(cwd, &task)),
+        Cmd::Skip { task } => run_control(|cwd| relay::scheduler::skip(cwd, &task)),
         Cmd::Quota => run_quota(),
         Cmd::Guard { format } => {
             let fmt = match format {
@@ -128,6 +132,79 @@ fn main() -> ExitCode {
             eprintln!("not implemented");
             ExitCode::from(1)
         }
+    }
+}
+
+fn usage_err(e: &anyhow::Error) -> ExitCode {
+    let msg = format!("{e:#}")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(": ");
+    eprintln!("{msg}");
+    ExitCode::from(2)
+}
+
+fn run_next() -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match relay::scheduler::next(&cwd) {
+        Ok(val) => {
+            println!("{}", serde_json::to_string(&val).expect("valid JSON"));
+            ExitCode::SUCCESS
+        }
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_scheduler(parallel: Option<usize>, host: HostArg) -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let n = match parallel {
+        Some(n) => n,
+        None => {
+            let paths = match relay::state::paths(&cwd) {
+                Ok(p) => p,
+                Err(e) => return usage_err(&e),
+            };
+            match relay::config::load(&paths.repo) {
+                Ok(cfg) => cfg.parallel,
+                Err(e) => return usage_err(&e),
+            }
+        }
+    };
+    let host = match host {
+        HostArg::Claude => relay::scheduler::Host::Claude,
+        HostArg::Agy => relay::scheduler::Host::Agy,
+    };
+    match relay::scheduler::run(&cwd, n, host) {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_control(f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) -> ExitCode {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match f(&cwd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => usage_err(&e),
     }
 }
 
