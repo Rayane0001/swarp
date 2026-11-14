@@ -42,8 +42,19 @@ pub fn paths(start: &Path) -> Result<Paths> {
     {
         bail!("{} must be a directory, not a symlink or file", dir.display());
     }
-    let wt_root = parent.join(".relay-wt").join(name);
+    let wt_root = parent.join(".worktrees").join(name);
     Ok(Paths { repo, dir, wt_root })
+}
+
+/// Stable FNV-1a 64-bit hex digest used for keying per-worktree guard metadata without exposing worktree paths.
+pub fn guard_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in canonical.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }
 
 pub fn lock(p: &Paths) -> Result<RunLock> {

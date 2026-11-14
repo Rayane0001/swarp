@@ -127,9 +127,9 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
         }
         Provider::Agy => {
             let agent = if spec.read_only {
-                "relay-reader"
+                "reader"
             } else {
-                "relay-worker"
+                "worker"
             };
             let mut args = vec![
                 "agy".into(),
@@ -404,6 +404,26 @@ pub(crate) fn is_secret_env(name: &str) -> bool {
         || matches!(upper.as_str(), "GH_TOKEN" | "GITHUB_TOKEN")
 }
 
+fn is_blocked_worker_env(name: &str) -> bool {
+    if is_secret_env(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with("RELAY_")
+        || [
+            "ANTHROPIC_",
+            "CLAUDE_",
+            "GEMINI_",
+            "GOOGLE_",
+            "OPENAI_",
+            "CODEX_",
+            "AGY_",
+            "ANTIGRAVITY_",
+        ]
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+}
+
 const FORCED_ENV: [(&str, &str); 5] = [
     ("DISABLE_TELEMETRY", "1"),
     ("DISABLE_ERROR_REPORTING", "1"),
@@ -412,16 +432,28 @@ const FORCED_ENV: [(&str, &str); 5] = [
     ("DO_NOT_TRACK", "1"),
 ];
 
-/// Returns allowlisted environment variables (always excluding `*_API_KEY` and `*_AUTH_TOKEN`)
+/// Returns allowlisted environment variables (excluding secrets, orchestrator vars, and vendor vars)
 /// plus mandatory non-telemetry flags that cannot be removed or overridden by config.
 pub fn env(cfg: &Config) -> Vec<(String, String)> {
+    env_for(cfg, Provider::Claude)
+}
+
+/// Returns sanitized worker environment variables tailored to `provider`.
+pub fn env_for(cfg: &Config, provider: Provider) -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| {
-            !is_secret_env(k)
+            !is_blocked_worker_env(k)
                 && !FORCED_ENV.iter().any(|(fk, _)| fk == k)
                 && cfg.env_allow.iter().any(|allowed| allowed == k)
         })
         .collect();
-    vars.extend(FORCED_ENV.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+    vars.extend(
+        FORCED_ENV
+            .iter()
+            .filter(|(k, _)| {
+                provider == Provider::Claude || *k != "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+            })
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+    );
     vars
 }

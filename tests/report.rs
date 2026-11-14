@@ -44,7 +44,7 @@ fn status_format() {
     write(&p, "runs.jsonl", &[serde_json::json!({"ts": 1, "event": "start", "host": "claude", "merged": 0, "windows": []})]);
     let s = report::status(&p, &view(&[("p1", Some(0.5)), ("claude", Some(0.8)), ("z", None)]));
     let lines: Vec<&str> = s.lines().collect();
-    assert_eq!(lines[0], "demo  relay/demo  1/6 merged  1 running  1 blocked");
+    assert_eq!(lines[0], "demo  integration/demo  1/6 merged  1 running  1 blocked");
     assert!(lines.contains(&"T2 blocked: gates failed → .relay/escalations/T2.md"), "{s}");
     assert!(lines.contains(&"T4 needs_approval: new dependency: package.json → .relay/escalations/T4.md"), "{s}");
     assert!(lines.iter().any(|l| l.starts_with("T5 unreachable") && l.contains("T6")), "{s}");

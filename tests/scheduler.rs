@@ -73,7 +73,7 @@ fn two_tasks_parallel_merge() {
     for i in 0..3 {
         assert_eq!(e.status(i), "merged");
     }
-    let integ = e.repo.parent().unwrap().join(".relay-wt/repo/_integration");
+    let integ = e.repo.parent().unwrap().join(".worktrees/repo/_integration");
     for t in ["T1", "T2", "T3"] {
         assert!(integ.join(format!("done-{t}.txt")).exists(), "{t}");
     }
@@ -237,7 +237,7 @@ for a in "$@"; do
   fi
 done
 case "$*" in
-  *"--agent relay-reader"*)
+  *"--agent reader"*)
     printf '{{"conversation_id":"00000000-0000-4000-8000-000000000002","status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n'
     ;;
   *)

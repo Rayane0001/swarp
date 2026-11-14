@@ -91,11 +91,11 @@ fn happy_path_merges() {
     assert_eq!(e.run(), TaskResult::Merged);
     assert_eq!(e.calls(), ["test_author", "implementer", "reviewer"]);
     let i = e.integration();
-    assert_eq!(git(&i, &["branch", "--show-current"]), "relay/demo");
+    assert_eq!(git(&i, &["branch", "--show-current"]), "integration/demo");
     assert!(i.join("done.txt").exists());
     assert_eq!(std::fs::read_to_string(i.join("tests/t.sh")).unwrap(), "test -f done.txt\n");
     let log = git(&i, &["log", "--format=%s"]);
-    assert!(log.contains("relay: T1 tests") && log.contains("relay: T1 impl"), "{log}");
+    assert!(log.contains("T1: tests") && log.contains("T1: impl"), "{log}");
     assert_eq!(git(&e.ctx.paths.repo, &["rev-parse", "main"]), main_head);
     assert!(!e.ctx.paths.repo.join("done.txt").exists());
     assert!(!e.ctx.paths.wt_root.join("T1").exists());

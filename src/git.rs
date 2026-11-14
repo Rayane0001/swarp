@@ -13,18 +13,33 @@ pub enum Merge {
     Conflict,
 }
 
+fn git_raw_with_env<I, S>(dir: &Path, args: I, envs: &[(&str, &str)]) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().context("failed to spawn git")
+}
+
 fn git_raw<I, S>(dir: &Path, args: I) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .context("failed to spawn git")
+    git_raw_with_env(dir, args, &[])
 }
+
+const NEUTRAL_GIT_ENV: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "task"),
+    ("GIT_AUTHOR_EMAIL", "task@local"),
+    ("GIT_COMMITTER_NAME", "task"),
+    ("GIT_COMMITTER_EMAIL", "task@local"),
+];
 
 fn git_ok<I, S>(dir: &Path, args: I) -> Result<String>
 where
@@ -61,7 +76,7 @@ pub fn ensure_integration(p: &Paths, slug: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&p.wt_root)
         .with_context(|| format!("cannot create {}", p.wt_root.display()))?;
 
-    let branch = format!("relay/{slug}");
+    let branch = integration_branch(slug);
     if branch_exists(&p.repo, &branch)? {
         git_ok(
             &p.repo,
@@ -89,11 +104,11 @@ pub fn ensure_integration(p: &Paths, slug: &str) -> Result<PathBuf> {
     Ok(wt)
 }
 
-/// Ensures `<wt_root>/<task>` exists on `relay/<slug>/<task>` and returns `(path, base_sha)`
-/// where `base_sha` is the merge-base with `relay/<slug>`.
+/// Ensures `<wt_root>/<task>` exists on `task/<slug>/<task>` and returns `(path, base_sha)`
+/// where `base_sha` is the merge-base with `integration/<slug>`.
 pub fn task_worktree(p: &Paths, slug: &str, task: &str) -> Result<(PathBuf, String)> {
     let wt = p.wt_root.join(task);
-    let int_branch = format!("relay/{slug}");
+    let int_branch = integration_branch(slug);
     let task_branch = task_branch(slug, task);
 
     if !wt.exists() {
@@ -238,7 +253,11 @@ pub fn commit_all(dir: &Path, msg: &str) -> Result<bool> {
     if status.trim().is_empty() {
         return Ok(false);
     }
-    git_ok(dir, ["commit", "-qm", msg])?;
+    let out = git_raw_with_env(dir, ["commit", "-qm", msg], &NEUTRAL_GIT_ENV)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git failed: {}", stderr.trim());
+    }
     Ok(true)
 }
 
@@ -250,7 +269,7 @@ pub fn diff(dir: &Path, base: &str) -> Result<String> {
 
 /// Merges `branch` into the integration worktree with `--no-ff`, aborting cleanly on conflict.
 pub fn merge(integration: &Path, branch: &str, msg: &str) -> Result<Merge> {
-    let out = git_raw(integration, ["merge", "--no-ff", "-m", msg, branch])?;
+    let out = git_raw_with_env(integration, ["merge", "--no-ff", "-m", msg, branch], &NEUTRAL_GIT_ENV)?;
     if out.status.success() {
         return Ok(Merge::Done);
     }
@@ -282,9 +301,14 @@ pub fn remove_worktree(p: &Paths, task: &str) -> Result<()> {
     Ok(())
 }
 
-/// Task branches live outside `relay/` because git cannot hold both `relay/<slug>` and `relay/<slug>/<task>`.
+/// Integration branch name for a plan slug.
+pub fn integration_branch(slug: &str) -> String {
+    format!("integration/{slug}")
+}
+
+/// Task branch name under `task/` so it never collides with `integration/<slug>`.
 pub fn task_branch(slug: &str, task: &str) -> String {
-    format!("relay-task/{slug}/{task}")
+    format!("task/{slug}/{task}")
 }
 
 /// Returns the current `HEAD` commit SHA in `dir`.

@@ -22,7 +22,7 @@ fn integration_from_head() {
     let i = git::ensure_integration(&p, "demo").unwrap();
     assert_eq!(i, p.wt_root.join("_integration"));
     assert_eq!(head(&i, "HEAD"), head(&p.repo, "main"));
-    assert_eq!(git(&i, &["branch", "--show-current"]), "relay/demo");
+    assert_eq!(git(&i, &["branch", "--show-current"]), "integration/demo");
     assert_eq!(git(&p.repo, &["branch", "--show-current"]), "main");
     assert_eq!(git::ensure_integration(&p, "demo").unwrap(), i);
 }
@@ -47,7 +47,7 @@ fn task_worktree_reused() {
     let (wt, base) = git::task_worktree(&p, "demo", "T1").unwrap();
     assert_eq!(wt, p.wt_root.join("T1"));
     assert_eq!(base, head(&i, "HEAD"));
-    assert_eq!(git(&wt, &["branch", "--show-current"]), "relay-task/demo/T1");
+    assert_eq!(git(&wt, &["branch", "--show-current"]), "task/demo/T1");
     std::fs::write(wt.join("keep.txt"), "k").unwrap();
     let (wt2, base2) = git::task_worktree(&p, "demo", "T1").unwrap();
     assert_eq!((wt2.clone(), base2), (wt, base));
@@ -141,7 +141,7 @@ fn merge_done_into_integration_only() {
     let (wt, _) = git::task_worktree(&p, "demo", "T1").unwrap();
     std::fs::write(wt.join("f.txt"), "f").unwrap();
     git::commit_all(&wt, "f").unwrap();
-    assert!(matches!(git::merge(&i, "relay-task/demo/T1", "relay: T1").unwrap(), git::Merge::Done));
+    assert!(matches!(git::merge(&i, "task/demo/T1", "relay: T1").unwrap(), git::Merge::Done));
     assert!(i.join("f.txt").exists());
     assert_eq!(git(&i, &["log", "-1", "--format=%s"]), "relay: T1");
     assert_eq!(git(&i, &["rev-list", "--count", "--merges", "HEAD"]), "1");
@@ -160,7 +160,7 @@ fn merge_conflict_aborts() {
     let before = head(&i, "HEAD");
     std::fs::write(wt.join("README"), "task\n").unwrap();
     git::commit_all(&wt, "t").unwrap();
-    assert!(matches!(git::merge(&i, "relay-task/demo/T1", "m").unwrap(), git::Merge::Conflict));
+    assert!(matches!(git::merge(&i, "task/demo/T1", "m").unwrap(), git::Merge::Conflict));
     assert_eq!(git(&i, &["status", "--porcelain"]), "");
     assert_eq!(head(&i, "HEAD"), before);
 }

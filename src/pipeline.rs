@@ -423,7 +423,7 @@ fn step_write_tests(
         let summary = output
             .get("summary")
             .and_then(|v| v.as_str())
-            .unwrap_or("test author blocked")
+            .unwrap_or("blocked")
             .to_string();
         revert_since(wt, &call_base)?;
         fail_tests(ctx, &task.id, summary)?;
@@ -454,7 +454,7 @@ fn step_write_tests(
         return Ok(true);
     }
 
-    git::commit_all(wt, &format!("relay: {} tests", task.id))?;
+    git::commit_all(wt, &format!("{}: tests", task.id))?;
     update_task(ctx, &task.id, "tests", "ok", |t| {
         t.rt.status = Status::Impl;
         t.rt.test_family = Some(family);
@@ -560,7 +560,7 @@ fn step_implement(
             })?;
         }
         _ => {
-            git::commit_all(wt, &format!("relay: {} impl", task.id))?;
+            git::commit_all(wt, &format!("{}: impl", task.id))?;
             update_task(ctx, &task.id, "impl", "ok", |t| {
                 record_call(t);
                 t.rt.status = Status::Gates;
@@ -607,7 +607,28 @@ fn step_review(
     let diff_text = git::diff(wt, base_sha)?;
     std::fs::write(&diff_path, &diff_text)
         .with_context(|| format!("cannot write {}", diff_path.display()))?;
-    let diff_arg = diff_path.to_string_lossy().into_owned();
+    // Expose only an isolated temp path to the reviewer so `.relay/` stays opaque.
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let diff_dir = std::env::temp_dir().join(format!(
+        "diff-{}-{nanos}-r{round}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&diff_dir)
+        .with_context(|| format!("cannot create {}", diff_dir.display()))?;
+    let _diff_guard = TempDirGuard(diff_dir.clone());
+    let worker_diff_path = diff_dir.join(format!("review-{round}.diff"));
+    std::fs::write(&worker_diff_path, &diff_text)
+        .with_context(|| format!("cannot write {}", worker_diff_path.display()))?;
+    let diff_arg = worker_diff_path.to_string_lossy().into_owned();
 
     let Some(call_res) = call_with_reroute(
         ctx,
@@ -794,8 +815,8 @@ fn step_merge(
     anyhow::ensure!(task.rt.approved, "cannot merge unapproved task");
     revert_protected(ctx, wt, &git::head(wt)?)?;
     let branch = git::task_branch(slug, &task.id);
-    let merge_msg = format!("relay: {} {}", task.id, task.title);
-    let int_branch = format!("relay/{slug}");
+    let merge_msg = format!("{}: {}", task.id, task.title);
+    let int_branch = git::integration_branch(slug);
 
     enum MergeOutcome {
         Done,
@@ -850,7 +871,7 @@ fn step_merge(
                 } else {
                     if !test_files.is_empty() {
                         git::revert(wt, &pre_reset_head, &test_files)?;
-                        git::commit_all(wt, &format!("relay: {} tests", task.id))?;
+                        git::commit_all(wt, &format!("{}: tests", task.id))?;
                     }
                     Status::Impl
                 };

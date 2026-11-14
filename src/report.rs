@@ -145,8 +145,9 @@ pub fn status(p: &Paths, q: &QuotaView) -> String {
                 .filter(|t| t.rt.status == Status::Blocked)
                 .count();
             lines.push(format!(
-                "{}  relay/{}  {merged}/{total} merged  {running} running  {blocked} blocked",
-                plan.slug, plan.slug
+                "{}  {}  {merged}/{total} merged  {running} running  {blocked} blocked",
+                plan.slug,
+                crate::git::integration_branch(&plan.slug),
             ));
 
             for task in &plan.tasks {

@@ -143,6 +143,74 @@ fn contains_credential(s: &str) -> bool {
     false
 }
 
+fn has_restricted_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(s) => matches!(
+            s.to_str(),
+            Some(".relay" | ".relay-wt" | ".worktrees" | ".agents" | ".claude" | ".git")
+        ),
+        _ => false,
+    })
+}
+
+fn is_restricted_path(raw: &str, worktree: &Path) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['<', '>']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm_s = trimmed.replace('\\', "/");
+    let lower = norm_s.to_ascii_lowercase();
+    if lower == "/proc" || lower.starts_with("/proc/") {
+        return true;
+    }
+    if lower.contains(".config/relay")
+        || lower.contains(".cache/relay")
+        || lower.contains("/relay/config.toml")
+        || lower.ends_with("/claude-usage.json")
+        || lower.ends_with("/agy-usage.json")
+    {
+        return true;
+    }
+    if norm_s == "relay.toml" || norm_s.ends_with("/relay.toml") {
+        return true;
+    }
+
+    let norm_wt = lexical_normalize(worktree);
+    let candidate = Path::new(&norm_s);
+    if norm_s == "~" || norm_s.starts_with("~/") {
+        return has_restricted_component(candidate);
+    }
+
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        norm_wt.join(candidate)
+    };
+    let resolved = lexical_normalize(&joined);
+    if let Ok(rel) = resolved.strip_prefix(&norm_wt) {
+        return rel == Path::new("relay.toml")
+            || rel.components().any(|c| match c {
+                Component::Normal(s) => {
+                    matches!(s.to_str(), Some(".relay" | ".agents" | ".claude" | ".git"))
+                }
+                _ => false,
+            });
+    }
+
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return true;
+    }
+    if let Some(wt_parent) = norm_wt.parent()
+        && resolved.starts_with(wt_parent)
+    {
+        return true;
+    }
+    has_restricted_component(candidate) || has_restricted_component(&resolved)
+}
+
 fn check_write_target(raw: &str, worktree: &Path, protected: &GlobSet) -> Result<(), String> {
     if raw.is_empty() {
         return Err("empty write target".into());
@@ -1448,6 +1516,14 @@ fn check_segments(
             }
         }
         for tok in toks {
+            if is_restricted_path(tok, worktree) {
+                return Err("access to restricted path is denied".into());
+            }
+            if let Some((_, rhs)) = tok.split_once('=')
+                && is_restricted_path(rhs, worktree)
+            {
+                return Err("access to restricted path is denied".into());
+            }
             if (tok.starts_with("GIT_") || tok.starts_with("SSH_") || tok.starts_with("GH_"))
                 && is_env_assign(tok)
             {
@@ -1508,6 +1584,12 @@ fn check_segments(
                 }
                 "env" => {
                     check_env_args(&toks[i + 1..], worktree)?;
+                    if unwrap_exec_command(&toks[i..]).is_none() {
+                        return Err("environment inspection is not allowed".into());
+                    }
+                }
+                "printenv" => {
+                    return Err("environment inspection is not allowed".into());
                 }
                 n if is_posix_like_shell(n) => {
                     if allow_shell_c_recursion {
@@ -1593,6 +1675,9 @@ pub fn decide(call: &Call, worktree: &Path, protected: &GlobSet) -> Verdict {
         if contains_credential(p) {
             return Verdict::Deny("credential paths are denied".into());
         }
+        if is_restricted_path(p, worktree) {
+            return Verdict::Deny("access to restricted path is denied".into());
+        }
     }
 
     if is_command_tool(&call.tool) {
@@ -1638,10 +1723,15 @@ fn parse_claude(val: &Value) -> Result<Call, String> {
         .ok_or_else(|| "missing tool_input".to_string())?;
     let command = ti.get("command").and_then(Value::as_str).map(String::from);
     let mut paths = Vec::new();
-    for key in ["file_path", "path", "notebook_path"] {
+    for key in ["file_path", "path", "notebook_path", "glob"] {
         if let Some(s) = ti.get(key).and_then(Value::as_str) {
             paths.push(s.to_string());
         }
+    }
+    if tool.eq_ignore_ascii_case("glob")
+        && let Some(s) = ti.get("pattern").and_then(Value::as_str)
+    {
+        paths.push(s.to_string());
     }
     Ok(Call { tool, command, paths })
 }
@@ -1688,27 +1778,135 @@ fn parse_agy(val: &Value) -> Result<Call, String> {
     Ok(Call { tool, command, paths })
 }
 
-fn evaluate_stdin(format: &str) -> Result<Verdict, String> {
-    let worktree = std::env::var("RELAY_WORKTREE")
-        .map_err(|_| "missing RELAY_WORKTREE".to_string())?;
-    if worktree.is_empty() || !Path::new(&worktree).is_absolute() {
-        return Err("invalid RELAY_WORKTREE".to_string());
-    }
-    let raw_protected = std::env::var("RELAY_PROTECTED")
-        .map_err(|_| "missing RELAY_PROTECTED".to_string())?;
-    let patterns: Vec<String> = raw_protected
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
+fn resolve_guard_context(start_dir: &Path) -> Result<(PathBuf, GlobSet), String> {
+    let mut cur = start_dir.to_path_buf();
+    let wt_dir = loop {
+        if cur.join(".git").exists() {
+            break cur;
+        }
+        if !cur.pop() {
+            return Err("missing guard context".into());
+        }
+    };
+    let dot_git = wt_dir.join(".git");
+    let repo_dir = if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git)
+            .map_err(|_| "missing guard context".to_string())?;
+        let gitdir_raw = content
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing guard context".to_string())?;
+        let gitdir_p = Path::new(gitdir_raw);
+        let gitdir = if gitdir_p.is_absolute() {
+            lexical_normalize(gitdir_p)
+        } else {
+            lexical_normalize(&wt_dir.join(gitdir_p))
+        };
+        let commondir_file = gitdir.join("commondir");
+        let common_git = if let Ok(cd) = std::fs::read_to_string(&commondir_file) {
+            let rel = cd.trim();
+            if rel.is_empty() {
+                return Err("missing guard context".into());
+            }
+            let rp = Path::new(rel);
+            if rp.is_absolute() {
+                lexical_normalize(rp)
+            } else {
+                lexical_normalize(&gitdir.join(rp))
+            }
+        } else {
+            gitdir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .ok_or_else(|| "missing guard context".to_string())?
+        };
+        common_git
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "missing guard context".to_string())?
+    } else {
+        wt_dir.clone()
+    };
+
+    let ctx_path = repo_dir
+        .join(".relay")
+        .join("guards")
+        .join(format!("{}.json", crate::state::guard_key(&wt_dir)));
+    let raw =
+        std::fs::read_to_string(&ctx_path).map_err(|_| "missing guard context".to_string())?;
+    let json: Value =
+        serde_json::from_str(&raw).map_err(|_| "invalid guard context".to_string())?;
+    let wt_str = json
+        .get("worktree")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+        .ok_or_else(|| "invalid worktree context".to_string())?;
+    let patterns: Vec<String> = json
+        .get("protected")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "invalid protected paths".to_string())?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let protected = try_globs(&patterns).map_err(|e| format!("invalid RELAY_PROTECTED: {e}"))?;
+    let protected =
+        try_globs(&patterns).map_err(|e| format!("invalid protected paths: {e}"))?;
+    Ok((PathBuf::from(wt_str), protected))
+}
 
-    let mut stdin_buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut stdin_buf)
-        .map_err(|e| format!("stdin read error: {e}"))?;
-    let val: Value = serde_json::from_str(&stdin_buf).map_err(|e| format!("invalid JSON: {e}"))?;
+fn evaluate_stdin(format: &str) -> Result<Verdict, String> {
+    let env_wt = std::env::var("RELAY_WORKTREE").ok();
+    let env_prot = std::env::var("RELAY_PROTECTED").ok();
+
+    let (env_context, stdin_first): (Option<(PathBuf, GlobSet)>, Option<Value>) =
+        match (env_wt, env_prot) {
+            (Some(worktree), Some(raw_protected)) => {
+                if worktree.is_empty() || !Path::new(&worktree).is_absolute() {
+                    return Err("invalid worktree context".to_string());
+                }
+                let patterns: Vec<String> = raw_protected
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                let protected = try_globs(&patterns)
+                    .map_err(|e| format!("invalid protected paths: {e}"))?;
+                (Some((PathBuf::from(worktree), protected)), None)
+            }
+            (Some(_), None) => return Err("missing protected paths".to_string()),
+            (None, Some(_)) => return Err("missing worktree context".to_string()),
+            (None, None) => (None, None),
+        };
+
+    let val = match stdin_first {
+        Some(v) => v,
+        None => {
+            let mut stdin_buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut stdin_buf)
+                .map_err(|e| format!("stdin read error: {e}"))?;
+            serde_json::from_str(&stdin_buf).map_err(|e| format!("invalid JSON: {e}"))?
+        }
+    };
+
+    let (worktree, protected) = match env_context {
+        Some(ctx) => ctx,
+        None => {
+            let start_dir = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| "missing guard context".to_string())?;
+            resolve_guard_context(&start_dir)?
+        }
+    };
 
     let call = match format {
         "claude" => parse_claude(&val)?,
@@ -1716,7 +1914,7 @@ fn evaluate_stdin(format: &str) -> Result<Verdict, String> {
         _ => return Err(format!("unknown guard format {format:?}")),
     };
 
-    Ok(decide(&call, Path::new(&worktree), &protected))
+    Ok(decide(&call, &worktree, &protected))
 }
 
 /// Reads a PreToolUse payload from stdin, writes host-formatted denial JSON if denied, and returns the exit code.
@@ -1742,14 +1940,14 @@ pub fn run(format: &str) -> i32 {
         }
         Err(err) => {
             if format == "claude" {
-                eprintln!("relay guard error: {err}");
+                eprintln!("guard error: {err}");
                 2
             } else {
                 println!(
                     "{}",
                     json!({
                         "decision": "deny",
-                        "reason": format!("relay guard error: {err}"),
+                        "reason": format!("guard error: {err}"),
                     })
                 );
                 0

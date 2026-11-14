@@ -72,7 +72,7 @@ fn paths_layout() {
     let p = relay::state::paths(&r.join(".")).unwrap();
     assert_eq!(p.repo, r.canonicalize().unwrap());
     assert_eq!(p.dir, p.repo.join(".relay"));
-    assert_eq!(p.wt_root, p.repo.parent().unwrap().join(".relay-wt").join("repo"));
+    assert_eq!(p.wt_root, p.repo.parent().unwrap().join(".worktrees").join("repo"));
 }
 
 #[test]

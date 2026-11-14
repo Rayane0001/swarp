@@ -62,7 +62,7 @@ fn agy_effort_in_slug() {
     let a = argv(&c, "agy-hydrogen", Effort::High, false, None);
     assert_eq!(&a[..3], &["agy", "-p", "P"]);
     assert_eq!(after(&a, "--model"), "gemini-4-hydrogen-high");
-    assert_eq!(after(&a, "--agent"), "relay-worker");
+    assert_eq!(after(&a, "--agent"), "worker");
     assert_eq!(after(&a, "--output-format"), "json");
     assert_eq!(after(&a, "--json-schema"), "{}");
     assert!(!a.contains(&"--effort".into()));
@@ -78,7 +78,7 @@ fn read_only_tools() {
         after(&argv(&c, "claude-sonnet", Effort::High, false, None), "--allowedTools"),
         "Read,Glob,Grep,Edit,Write,Bash"
     );
-    assert_eq!(after(&argv(&c, "agy-hydrogen", Effort::High, true, None), "--agent"), "relay-reader");
+    assert_eq!(after(&argv(&c, "agy-hydrogen", Effort::High, true, None), "--agent"), "reader");
 }
 
 #[test]

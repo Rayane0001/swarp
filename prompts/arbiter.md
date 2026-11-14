@@ -1,5 +1,5 @@
 A task keeps failing. Decide how it proceeds. Read-only: change no files.
-- `retry`: the implementer tries again with your guidance.
-- `tests`: the tests are wrong; your guidance goes to the test author.
-- `block`: only the owner can decide; say why.
+- `retry`: write/fix code with your guidance and run checks again.
+- `tests`: the existing tests are wrong; revise the tests with your guidance.
+- `block`: cannot proceed without external clarification; say why.
 - Finish with the required schema (`action`: `retry`, `tests`, or `block`, `guidance`).

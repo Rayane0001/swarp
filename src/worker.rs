@@ -40,7 +40,7 @@ fn provider_str(p: Provider) -> &'static str {
     }
 }
 
-/// Writes `.agents/{agents/relay-{worker,reader}.md,hooks.json}` in `wt` and excludes `.agents/`.
+/// Writes `.agents/{agents/{worker,reader}.md,hooks.json}` in `wt` and excludes `.agents/`.
 pub fn setup_agy(wt: &Path, self_bin: &Path) -> Result<()> {
     let agents_dir = wt.join(".agents").join("agents");
     std::fs::create_dir_all(&agents_dir)
@@ -48,22 +48,24 @@ pub fn setup_agy(wt: &Path, self_bin: &Path) -> Result<()> {
 
     let worker_md = "\
 ---
-name: relay-worker
-description: Relay worker agent
+name: worker
+description: Worker agent
 tools: [read_file, edit_file, write_file, run_command, finish]
 ---
 ";
     let reader_md = "\
 ---
-name: relay-reader
-description: Relay read-only agent
+name: reader
+description: Read-only agent
 tools: [read_file, finish]
 ---
 ";
-    std::fs::write(agents_dir.join("relay-worker.md"), worker_md)
-        .context("cannot write relay-worker.md")?;
-    std::fs::write(agents_dir.join("relay-reader.md"), reader_md)
-        .context("cannot write relay-reader.md")?;
+    std::fs::write(agents_dir.join("worker.md"), worker_md)
+        .context("cannot write worker.md")?;
+    std::fs::write(agents_dir.join("reader.md"), reader_md)
+        .context("cannot write reader.md")?;
+    let _ = std::fs::remove_file(agents_dir.join("relay-worker.md"));
+    let _ = std::fs::remove_file(agents_dir.join("relay-reader.md"));
 
     let guard_cmd = format!(
         "{} guard --format agy",
@@ -296,8 +298,19 @@ pub fn call_with_guard(
     let _ = std::fs::write(runs_dir.join(format!("{stem}.prompt")), prompt);
     let out_path = runs_dir.join(format!("{stem}.out"));
 
+    struct GuardCtxFile(Option<PathBuf>);
+    impl Drop for GuardCtxFile {
+        fn drop(&mut self) {
+            if let Some(path) = &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     let mut prep_err: Option<String> = None;
+    let mut prep_detail: Option<String> = None;
     let mut cmd_and_stdin: Option<(Command, Option<&[u8]>)> = None;
+    let mut _guard_ctx_file = GuardCtxFile(None);
 
     match model_cfg.provider {
         Provider::Fake => match cfg.fake_command.as_deref() {
@@ -306,7 +319,7 @@ pub fn call_with_guard(
                 cmd.args(["-c", fake_cmd]);
                 cmd.current_dir(wt);
                 cmd.env_clear();
-                for (k, v) in provider::env(cfg) {
+                for (k, v) in provider::env_for(cfg, Provider::Fake) {
                     cmd.env(k, v);
                 }
                 cmd.env("RELAY_WORKTREE", wt);
@@ -324,29 +337,48 @@ pub fn call_with_guard(
             if model_cfg.provider == Provider::Agy
                 && let Err(e) = setup_agy(wt, guard_bin)
             {
-                prep_err = Some(format!("setup_agy: {e:#}"));
+                prep_err = Some("worker setup failed".to_string());
+                prep_detail = Some(format!("setup_agy: {e:#}"));
             }
             if prep_err.is_none() {
-                let spec = CallSpec {
-                    model: model_cfg,
-                    effort,
-                    prompt,
-                    schema: prompts::schema(role),
-                    resume,
-                    read_only,
-                    guard_bin,
-                };
-                let argv = provider::argv(&spec);
-                let mut cmd = Command::new(&argv[0]);
-                cmd.args(&argv[1..]);
-                cmd.current_dir(wt);
-                cmd.env_clear();
-                for (k, v) in provider::env(cfg) {
-                    cmd.env(k, v);
+                let guards_dir = p.dir.join("guards");
+                if let Err(e) = std::fs::create_dir_all(&guards_dir) {
+                    prep_err = Some("worker setup failed".to_string());
+                    prep_detail = Some(format!("cannot create {}: {e}", guards_dir.display()));
+                } else {
+                    let canonical_wt = std::fs::canonicalize(wt).unwrap_or_else(|_| wt.to_path_buf());
+                    let ctx_path = guards_dir.join(format!("{}.json", state::guard_key(wt)));
+                    let protected_list: Vec<&str> =
+                        protected.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let ctx_json = json!({
+                        "worktree": canonical_wt.to_string_lossy(),
+                        "protected": protected_list,
+                    });
+                    if let Err(e) = std::fs::write(&ctx_path, ctx_json.to_string()) {
+                        prep_err = Some("worker setup failed".to_string());
+                        prep_detail = Some(format!("cannot write {}: {e}", ctx_path.display()));
+                    } else {
+                        _guard_ctx_file = GuardCtxFile(Some(ctx_path));
+                        let spec = CallSpec {
+                            model: model_cfg,
+                            effort,
+                            prompt,
+                            schema: prompts::schema(role),
+                            resume,
+                            read_only,
+                            guard_bin,
+                        };
+                        let argv = provider::argv(&spec);
+                        let mut cmd = Command::new(&argv[0]);
+                        cmd.args(&argv[1..]);
+                        cmd.current_dir(wt);
+                        cmd.env_clear();
+                        for (k, v) in provider::env_for(cfg, model_cfg.provider) {
+                            cmd.env(k, v);
+                        }
+                        cmd_and_stdin = Some((cmd, None));
+                    }
                 }
-                cmd.env("RELAY_WORKTREE", wt);
-                cmd.env("RELAY_PROTECTED", &protected);
-                cmd_and_stdin = Some((cmd, None));
             }
         }
     }
@@ -357,7 +389,8 @@ pub fn call_with_guard(
     let failed: Option<String>;
 
     if let Some(reason) = prep_err {
-        let _ = std::fs::write(&out_path, format!("{reason}\n"));
+        let log_line = prep_detail.as_deref().unwrap_or(&reason);
+        let _ = std::fs::write(&out_path, format!("{log_line}\n"));
         failed = Some(reason);
     } else if let Some((cmd, stdin_bytes)) = cmd_and_stdin {
         match gates::run_timeout(cmd, stdin_bytes, cfg.worker_timeout_s) {

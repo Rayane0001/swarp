@@ -130,9 +130,9 @@ fn agy_files_written() {
     let e = env("");
     worker::setup_agy(&e.p.repo, std::path::Path::new("/x/a & b/relay")).unwrap();
     let a = e.p.repo.join(".agents");
-    let w = std::fs::read_to_string(a.join("agents/relay-worker.md")).unwrap();
+    let w = std::fs::read_to_string(a.join("agents/worker.md")).unwrap();
     assert!(w.contains("read_file") && w.contains("edit_file") && w.contains("write_file") && w.contains("run_command"));
-    let r = std::fs::read_to_string(a.join("agents/relay-reader.md")).unwrap();
+    let r = std::fs::read_to_string(a.join("agents/reader.md")).unwrap();
     assert!(r.contains("read_file") && !r.contains("run_command") && !r.contains("write_file"));
     let h: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(a.join("hooks.json")).unwrap()).unwrap();
     assert!(h.to_string().contains("'/x/a & b/relay' guard --format agy"), "{h}");
@@ -249,7 +249,7 @@ fn agy_cleans_up_session_on_success_and_failure() {
     let script_ok = format!(
         r#"
 case "$*" in
-  *"--agent relay-reader"*)
+  *"--agent reader"*)
     id="{rev_id}"
     mkdir -p "{sd}/brain/$id" "{sd}/conversations" "{sd}/presence"
     echo x > "{sd}/brain/$id/note.md"
@@ -349,9 +349,9 @@ fn agy_agents_include_finish_tool() {
     let e = env("");
     worker::setup_agy(&e.p.repo, std::path::Path::new("relay")).unwrap();
     let agents = e.p.repo.join(".agents/agents");
-    let worker_md = std::fs::read_to_string(agents.join("relay-worker.md")).unwrap();
-    let reader_md = std::fs::read_to_string(agents.join("relay-reader.md")).unwrap();
-    assert!(worker_md.contains("finish"), "relay-worker.md must allow finish tool:\n{worker_md}");
-    assert!(reader_md.contains("finish"), "relay-reader.md must allow finish tool:\n{reader_md}");
+    let worker_md = std::fs::read_to_string(agents.join("worker.md")).unwrap();
+    let reader_md = std::fs::read_to_string(agents.join("reader.md")).unwrap();
+    assert!(worker_md.contains("finish"), "worker.md must allow finish tool:\n{worker_md}");
+    assert!(reader_md.contains("finish"), "reader.md must allow finish tool:\n{reader_md}");
     assert!(!reader_md.contains("run_command") && !reader_md.contains("write_file") && !reader_md.contains("edit_file"));
 }
