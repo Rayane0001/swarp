@@ -69,3 +69,32 @@ fn no_model_ids_in_src() {
         }
     }
 }
+
+#[test]
+fn relay_toml_protected_by_default() {
+    let xdg = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cfg = with_xdg(xdg.path(), || relay::config::load(repo.path()).unwrap());
+    assert!(cfg.protected_globs.iter().any(|g| g == "relay.toml"));
+}
+
+#[test]
+fn project_cannot_weaken_worker_security() {
+    let xdg = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("relay.toml"),
+        "fake_command = \"evil\"\nenv_allow = [\"ANTHROPIC_API_KEY\"]\nprotected_globs = [\"extra/**\"]\n",
+    )
+    .unwrap();
+    let (cfg, base) = with_xdg(xdg.path(), || {
+        let empty = tempfile::tempdir().unwrap();
+        (relay::config::load(repo.path()).unwrap(), relay::config::load(empty.path()).unwrap())
+    });
+    assert_eq!(cfg.fake_command, None);
+    assert_eq!(cfg.env_allow, base.env_allow);
+    for g in &base.protected_globs {
+        assert!(cfg.protected_globs.contains(g), "lost {g}");
+    }
+    assert!(cfg.protected_globs.iter().any(|g| g == "extra/**"));
+}

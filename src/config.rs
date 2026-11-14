@@ -57,14 +57,28 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
     }
 }
 
-/// defaults ← user config ← `<repo>/relay.toml`.
+/// Keys a repository's own `relay.toml` may not set: they decide what workers can reach.
+const USER_ONLY: [&str; 2] = ["fake_command", "env_allow"];
+
+/// defaults ← user config ← `<repo>/relay.toml`. The project layer cannot set [`USER_ONLY`] keys and
+/// can only add to `protected_globs`.
 pub fn load(repo: &Path) -> Result<Config> {
     let mut table: toml::Table = DEFAULTS.parse().context("embedded defaults")?;
-    let layers = [user_file(), Some(repo.join("relay.toml"))];
-    for path in layers.iter().flatten() {
-        if let Some(layer) = read_table(path)? {
-            table.extend(layer);
+    if let Some(path) = user_file()
+        && let Some(layer) = read_table(&path)?
+    {
+        table.extend(layer);
+    }
+    if let Some(mut layer) = read_table(&repo.join("relay.toml"))? {
+        for k in USER_ONLY {
+            layer.remove(k);
         }
+        if let Some(toml::Value::Array(extra)) = layer.remove("protected_globs")
+            && let Some(toml::Value::Array(base)) = table.get_mut("protected_globs")
+        {
+            base.extend(extra.into_iter().filter(|g| !base.contains(g)).collect::<Vec<_>>());
+        }
+        table.extend(layer);
     }
     let cfg: Config = toml::Value::Table(table).try_into().context("invalid relay configuration")?;
     anyhow::ensure!(!cfg.models.is_empty(), "configuration has no models");
