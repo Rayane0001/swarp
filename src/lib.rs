@@ -8,3 +8,4 @@ pub mod provider;
 pub mod quota;
 pub mod router;
 pub mod state;
+pub mod worker;

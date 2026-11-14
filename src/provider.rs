@@ -11,7 +11,7 @@ pub enum Effort {
 }
 
 impl Effort {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Effort::Medium => "medium",
             Effort::High => "high",
@@ -42,7 +42,7 @@ pub struct Parsed {
     pub error: Option<String>,
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if !s.contains('\'') {
         return format!("'{s}'");
     }

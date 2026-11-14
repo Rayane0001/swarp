@@ -1,0 +1,379 @@
+//! End-to-end worker invocation, schema verification, agy workspace setup, and ledger logging.
+
+use crate::config::{Config, Provider};
+use crate::gates;
+use crate::plan::Task;
+use crate::prompts;
+use crate::provider::{self, CallSpec, Effort, Parsed};
+use crate::router::Role;
+use crate::state::{self, Paths};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub output: Option<Value>,
+    pub session: Option<String>,
+    pub limit_hit: bool,
+    pub failed: Option<String>,
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::TestAuthor => "test_author",
+        Role::Implementer => "implementer",
+        Role::Reviewer => "reviewer",
+        Role::Arbiter => "arbiter",
+    }
+}
+
+fn provider_str(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "claude",
+        Provider::Agy => "agy",
+        Provider::Fake => "fake",
+    }
+}
+
+/// Writes `.agents/{agents/relay-{worker,reader}.md,hooks.json}` in `wt` and excludes `.agents/`.
+pub fn setup_agy(wt: &Path, self_bin: &Path) -> Result<()> {
+    let agents_dir = wt.join(".agents").join("agents");
+    std::fs::create_dir_all(&agents_dir)
+        .with_context(|| format!("cannot create {}", agents_dir.display()))?;
+
+    let worker_md = "\
+---
+name: relay-worker
+description: Relay worker agent
+tools: [read_file, edit_file, write_file, run_command]
+---
+";
+    let reader_md = "\
+---
+name: relay-reader
+description: Relay read-only agent
+tools: [read_file]
+---
+";
+    std::fs::write(agents_dir.join("relay-worker.md"), worker_md)
+        .context("cannot write relay-worker.md")?;
+    std::fs::write(agents_dir.join("relay-reader.md"), reader_md)
+        .context("cannot write relay-reader.md")?;
+
+    let guard_cmd = format!(
+        "{} guard --format agy",
+        provider::shell_quote(&self_bin.to_string_lossy())
+    );
+    let hooks = json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": guard_cmd,
+                }]
+            }]
+        }
+    });
+    let hooks_path = wt.join(".agents").join("hooks.json");
+    std::fs::write(&hooks_path, format!("{}\n", serde_json::to_string_pretty(&hooks)?))
+        .with_context(|| format!("cannot write {}", hooks_path.display()))?;
+
+    state::exclude(wt, ".agents/")?;
+    Ok(())
+}
+
+fn next_run_index(runs_dir: &Path) -> u32 {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return 1;
+    };
+    let mut max_n = 0_u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some((prefix, _)) = name.split_once('-')
+            && let Ok(n) = prefix.parse::<u32>()
+        {
+            max_n = max_n.max(n);
+        }
+    }
+    max_n + 1
+}
+
+fn validate_schema(schema: &Value, val: &Value) -> bool {
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+        && !allowed.iter().any(|item| item == val)
+    {
+        return false;
+    }
+
+    if let Some(ty) = schema.get("type").and_then(Value::as_str) {
+        let ok = match ty {
+            "object" => val.is_object(),
+            "array" => val.is_array(),
+            "string" => val.is_string(),
+            "boolean" => val.is_boolean(),
+            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+            "number" => val.is_number(),
+            "null" => val.is_null(),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+
+    if let Some(obj) = val.as_object() {
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for key in required {
+                let Some(key_str) = key.as_str() else {
+                    return false;
+                };
+                if !obj.contains_key(key_str) {
+                    return false;
+                }
+            }
+        }
+        let props = schema.get("properties").and_then(Value::as_object);
+        let no_extra = schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                if !validate_schema(prop_schema, v) {
+                    return false;
+                }
+            } else if no_extra {
+                return false;
+            }
+        }
+    }
+
+    if let Some(arr) = val.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for item in arr {
+            if !validate_schema(item_schema, item) {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn build_protected(cfg: &Config, task: &Task, role: Role) -> String {
+    let mut globs = cfg.protected_globs.clone();
+    if role == Role::Implementer {
+        globs.extend(task.tests.iter().cloned());
+        globs.extend(cfg.test_globs.iter().cloned());
+    }
+    globs.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_ledger(
+    p: &Paths,
+    task: &Task,
+    role: Role,
+    model_cfg: &crate::config::ModelCfg,
+    effort: Effort,
+    parsed: &Parsed,
+    duration_s: f64,
+    limit_hit: bool,
+    failed: Option<&str>,
+    degraded: bool,
+) {
+    let entry = json!({
+        "ts": state::rfc3339(state::now()),
+        "task": task.id,
+        "role": role_str(role),
+        "model_id": model_cfg.id,
+        "provider": provider_str(model_cfg.provider),
+        "effort": effort.as_str(),
+        "tier": model_cfg.tier,
+        "attempt": task.rt.attempts,
+        "input_tokens": parsed.input_tokens,
+        "output_tokens": parsed.output_tokens,
+        "cache_read_tokens": parsed.cache_read_tokens,
+        "cost_usd": parsed.cost_usd,
+        "duration_s": duration_s,
+        "limit_hit": limit_hit,
+        "failed": failed,
+        "degraded": degraded,
+    });
+    if let Ok(line) = serde_json::to_string(&entry)
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p.dir.join("ledger.jsonl"))
+    {
+        let _ = f.write_all(format!("{line}\n").as_bytes());
+    }
+}
+
+/// Executes one worker call end to end, saving run artifacts and appending to `.relay/ledger.jsonl`.
+#[allow(clippy::too_many_arguments)]
+pub fn call(
+    cfg: &Config,
+    p: &Paths,
+    wt: &Path,
+    task: &Task,
+    role: Role,
+    model: usize,
+    effort: Effort,
+    prompt: &str,
+    resume: Option<&str>,
+    degraded: bool,
+) -> Outcome {
+    let t0 = Instant::now();
+    let model_cfg = &cfg.models[model];
+    let r_str = role_str(role);
+    let read_only = matches!(role, Role::Reviewer | Role::Arbiter);
+    let protected = build_protected(cfg, task, role);
+
+    let runs_dir = p.dir.join("runs").join(&task.id);
+    let _ = std::fs::create_dir_all(&runs_dir);
+    let n = next_run_index(&runs_dir);
+    let stem = format!("{n}-{r_str}");
+    let _ = std::fs::write(runs_dir.join(format!("{stem}.prompt")), prompt);
+    let out_path = runs_dir.join(format!("{stem}.out"));
+
+    let mut prep_err: Option<String> = None;
+    let mut cmd_and_stdin: Option<(Command, Option<&[u8]>)> = None;
+
+    match model_cfg.provider {
+        Provider::Fake => match cfg.fake_command.as_deref() {
+            Some(fake_cmd) => {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", fake_cmd]);
+                cmd.current_dir(wt);
+                cmd.env_clear();
+                for (k, v) in provider::env(cfg) {
+                    cmd.env(k, v);
+                }
+                cmd.env("RELAY_WORKTREE", wt);
+                cmd.env("RELAY_PROTECTED", &protected);
+                cmd.env("RELAY_ROLE", r_str);
+                cmd.env(
+                    "RELAY_MODEL",
+                    model_cfg.model.replace("{effort}", effort.as_str()),
+                );
+                cmd_and_stdin = Some((cmd, Some(prompt.as_bytes())));
+            }
+            None => prep_err = Some("missing fake_command".to_string()),
+        },
+        Provider::Claude | Provider::Agy => {
+            let guard_bin =
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("relay"));
+            if model_cfg.provider == Provider::Agy
+                && let Err(e) = setup_agy(wt, &guard_bin)
+            {
+                prep_err = Some(format!("setup_agy: {e:#}"));
+            }
+            if prep_err.is_none() {
+                let spec = CallSpec {
+                    model: model_cfg,
+                    effort,
+                    prompt,
+                    schema: prompts::schema(role),
+                    resume,
+                    read_only,
+                    guard_bin: &guard_bin,
+                };
+                let argv = provider::argv(&spec);
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                cmd.current_dir(wt);
+                cmd.env_clear();
+                for (k, v) in provider::env(cfg) {
+                    cmd.env(k, v);
+                }
+                cmd.env("RELAY_WORKTREE", wt);
+                cmd.env("RELAY_PROTECTED", &protected);
+                cmd_and_stdin = Some((cmd, None));
+            }
+        }
+    }
+
+    let mut parsed = Parsed::default();
+    let mut output: Option<Value> = None;
+    let mut limit_hit = false;
+    let failed: Option<String>;
+
+    if let Some(reason) = prep_err {
+        let _ = std::fs::write(&out_path, format!("{reason}\n"));
+        failed = Some(reason);
+    } else if let Some((cmd, stdin_bytes)) = cmd_and_stdin {
+        match gates::run_timeout(cmd, stdin_bytes, cfg.worker_timeout_s) {
+            Ok(Some(out)) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let raw = if stderr.is_empty() {
+                    stdout.into_owned()
+                } else if stdout.is_empty() {
+                    stderr.into_owned()
+                } else {
+                    format!("{stdout}\n[stderr]\n{stderr}")
+                };
+                let _ = std::fs::write(&out_path, &raw);
+
+                parsed = provider::parse(
+                    model_cfg.provider,
+                    &String::from_utf8_lossy(&out.stdout),
+                );
+                limit_hit = parsed.limit_hit;
+
+                if limit_hit {
+                    failed = parsed.error.clone().or_else(|| Some("limit hit".into()));
+                } else {
+                    let schema_val: Value = serde_json::from_str(prompts::schema(role))
+                        .expect("role schema is valid JSON");
+                    match parsed.structured.clone() {
+                        Some(val) if validate_schema(&schema_val, &val) => {
+                            output = Some(val);
+                            failed = None;
+                        }
+                        _ => {
+                            failed = Some("no structured output".to_string());
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                let _ = std::fs::write(&out_path, "timeout\n");
+                failed = Some("timeout".to_string());
+            }
+            Err(e) => {
+                let msg = format!("spawn: {e}");
+                let _ = std::fs::write(&out_path, format!("{msg}\n"));
+                failed = Some(msg);
+            }
+        }
+    } else {
+        failed = Some("internal error".to_string());
+    }
+
+    append_ledger(
+        p,
+        task,
+        role,
+        model_cfg,
+        effort,
+        &parsed,
+        t0.elapsed().as_secs_f64(),
+        limit_hit,
+        failed.as_deref(),
+        degraded,
+    );
+
+    Outcome {
+        output,
+        session: parsed.session,
+        limit_hit,
+        failed,
+    }
+}

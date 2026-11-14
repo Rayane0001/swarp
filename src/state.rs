@@ -80,6 +80,53 @@ pub fn journal(p: &Paths, task: &str, stage: &str, result: &str) -> Result<()> {
     Ok(())
 }
 
+/// Adds `pattern` to the repository's common `info/exclude` file if not already present.
+pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .context("failed to run git rev-parse --git-common-dir")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git rev-parse --git-common-dir failed"
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = raw.trim_end_matches(['\r', '\n']);
+    let common_dir = {
+        let p = Path::new(raw);
+        if p.is_relative() {
+            repo.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let exclude_path = common_dir.join("info").join("exclude");
+    if let Some(parent) = exclude_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let existing = match std::fs::read_to_string(&exclude_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", exclude_path.display()));
+        }
+    };
+    if !existing.lines().any(|l| l.trim() == pattern) {
+        let mut updated = existing;
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(pattern);
+        updated.push('\n');
+        std::fs::write(&exclude_path, updated)
+            .with_context(|| format!("cannot write {}", exclude_path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn now() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
