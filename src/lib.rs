@@ -3,6 +3,7 @@ pub mod gates;
 pub mod git;
 pub mod guard;
 pub mod plan;
+pub mod prompts;
 pub mod provider;
 pub mod quota;
 pub mod router;
