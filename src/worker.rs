@@ -174,6 +174,41 @@ fn build_protected(cfg: &Config, task: &Task, role: Role) -> String {
     globs.join("\n")
 }
 
+fn is_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+fn remove_path_if_exists(path: &Path, allow_dir: bool) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+    } else if allow_dir {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn cleanup_agy_session(cfg: &Config, id: &str) {
+    if !is_uuid(id) {
+        return;
+    }
+    let Some(state_dir) = cfg.agy_state_dir() else {
+        return;
+    };
+    remove_path_if_exists(&state_dir.join("brain").join(id), true);
+    remove_path_if_exists(&state_dir.join("conversations").join(format!("{id}.db")), false);
+    remove_path_if_exists(&state_dir.join("presence").join(format!("{id}.lock")), false);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_ledger(
     p: &Paths,
@@ -325,6 +360,11 @@ pub fn call(
                     model_cfg.provider,
                     &String::from_utf8_lossy(&out.stdout),
                 );
+                if model_cfg.provider == Provider::Agy
+                    && let Some(id) = parsed.session.as_deref()
+                {
+                    cleanup_agy_session(cfg, id);
+                }
                 limit_hit = parsed.limit_hit;
 
                 if limit_hit {

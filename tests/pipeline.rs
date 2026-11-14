@@ -224,3 +224,45 @@ fn no_model_waits() {
     assert_eq!(e.task().rt.status, Status::Todo);
     assert!(e.calls().is_empty());
 }
+
+#[test]
+fn write_tests_reverts_protected_matching_test_glob() {
+    let e = env("FAKE_TEST_PROTECTED=1");
+    std::fs::create_dir_all(e.ctx.paths.repo.join(".github")).unwrap();
+    std::fs::write(e.ctx.paths.repo.join(".github/test_ci.yml"), "orig\n").unwrap();
+    git(&e.ctx.paths.repo, &["add", ".github/test_ci.yml"]);
+    git(&e.ctx.paths.repo, &["commit", "-qm", "add protected test_ci"]);
+
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(
+        std::fs::read_to_string(e.integration().join(".github/test_ci.yml")).unwrap(),
+        "orig\n"
+    );
+    assert!(!e.integration().join(".claude/foo.test.js").exists());
+}
+
+#[test]
+fn protected_reverted_in_every_step_and_blocked_before_merge() {
+    // Part A: verify/gates and reviewer touching protected paths are reverted and never committed.
+    let e = env("FAKE_VERIFY_TOUCHES_PROTECTED=1 FAKE_REVIEWER_TOUCHES_PROTECTED=1");
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert!(!e.integration().join(".github/ci.yml").exists());
+    assert!(!e.integration().join(".github/rev.yml").exists());
+
+    // Part B: a protected file already committed on the task branch cannot reach merge without approval.
+    let e2 = env("");
+    let _integ = relay::git::ensure_integration(&e2.ctx.paths, "demo").unwrap();
+    let (wt, _) = relay::git::task_worktree(&e2.ctx.paths, "demo", "T1").unwrap();
+    std::fs::create_dir_all(wt.join(".github")).unwrap();
+    std::fs::write(wt.join(".github/ci.yml"), "evil\n").unwrap();
+    std::fs::write(wt.join("done.txt"), "ok\n").unwrap();
+    relay::git::commit_all(&wt, "sneaky protected commit").unwrap();
+    {
+        let mut p = e2.ctx.plan.lock().unwrap();
+        p.tasks[0].rt.status = Status::Review;
+        relay::plan::save(&e2.ctx.paths, &p).unwrap();
+    }
+    assert_eq!(e2.run(), TaskResult::NeedsApproval);
+    assert!(!e2.task().rt.approved);
+    assert!(!e2.integration().join(".github/ci.yml").exists());
+}

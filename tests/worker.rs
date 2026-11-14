@@ -142,3 +142,174 @@ fn agy_files_written() {
     let ex = std::fs::read_to_string(e.p.repo.join(".git/info/exclude")).unwrap();
     assert_eq!(ex.lines().filter(|l| l.trim() == ".agents/").count(), 1);
 }
+
+fn run_fake_agy(
+    state_dir_cfg: Option<&std::path::Path>,
+    script_body: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, std::process::Output) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg-cfg/relay");
+    let xdg_cache = tmp.path().join("xdg-cache/relay");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_cache).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    std::fs::write(
+        xdg_cache.join("agy-usage.json"),
+        include_str!("fixtures/agy_usage.json"),
+    )
+    .unwrap();
+
+    let state_line = match state_dir_cfg {
+        Some(p) => format!("agy_state_dir = {:?}\n", p.to_string_lossy()),
+        None => String::new(),
+    };
+    std::fs::write(
+        xdg_cfg.join("config.toml"),
+        format!(
+            "max_attempts = 1\n{state_line}\
+             [[models]]\nid = \"a\"\nprovider = \"agy\"\nmodel = \"m\"\ntier = 2\nfamily = \"f\"\npool = \"Gemini Models\"\n"
+        ),
+    )
+    .unwrap();
+
+    let agy_bin = bin_dir.join("agy");
+    std::fs::write(&agy_bin, format!("#!/bin/sh\n{script_body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let r = repo(tmp.path());
+    let mut t = task_json("T1", &[]);
+    t["kind"] = serde_json::json!("mechanical");
+    t["tests"] = serde_json::json!([]);
+    let plan_file = tmp.path().join("plan.json");
+    std::fs::write(&plan_file, plan_json(vec![t]).to_string()).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let import = std::process::Command::new(bin())
+        .current_dir(&r)
+        .args(["plan", "import", plan_file.to_str().unwrap()])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-cfg"))
+        .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+        .output()
+        .unwrap();
+    assert!(import.status.success(), "{}", String::from_utf8_lossy(&import.stderr));
+
+    let out = std::process::Command::new(bin())
+        .current_dir(&r)
+        .args(["run", "--host", "agy"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg-cfg"))
+        .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+        .env("PATH", path_env)
+        .output()
+        .unwrap();
+    (tmp, home, out)
+}
+
+fn seed_session(state_dir: &std::path::Path, id: &str) {
+    std::fs::create_dir_all(state_dir.join("brain").join(id)).unwrap();
+    std::fs::create_dir_all(state_dir.join("conversations")).unwrap();
+    std::fs::create_dir_all(state_dir.join("presence")).unwrap();
+    std::fs::write(state_dir.join("brain").join(id).join("meta.txt"), "x").unwrap();
+    std::fs::write(state_dir.join("conversations").join(format!("{id}.db")), "x").unwrap();
+    std::fs::write(state_dir.join("presence").join(format!("{id}.lock")), "x").unwrap();
+}
+
+fn session_exists(state_dir: &std::path::Path, id: &str) -> (bool, bool, bool) {
+    (
+        state_dir.join("brain").join(id).exists(),
+        state_dir.join("conversations").join(format!("{id}.db")).exists(),
+        state_dir.join("presence").join(format!("{id}.lock")).exists(),
+    )
+}
+
+#[test]
+fn agy_cleans_up_session_on_success_and_failure() {
+    let keep_id = "99999999-9999-4999-8999-999999999999";
+
+    // Success case with overridden agy_state_dir
+    let state_tmp = tempfile::tempdir().unwrap();
+    let state_dir = state_tmp.path().join("agy-state");
+    let ok_id = "11111111-2222-4333-8444-555555555555";
+    let rev_id = "22222222-2222-4333-8444-555555555555";
+    seed_session(&state_dir, keep_id);
+    std::fs::write(state_dir.join("extra.txt"), "keep").unwrap();
+    let script_ok = format!(
+        r#"
+case "$*" in
+  *"--agent relay-reader"*)
+    id="{rev_id}"
+    mkdir -p "{sd}/brain/$id" "{sd}/conversations" "{sd}/presence"
+    echo x > "{sd}/brain/$id/note.md"
+    echo x > "{sd}/conversations/$id.db"
+    echo x > "{sd}/presence/$id.lock"
+    printf '{{"conversation_id":"%s","status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n' "$id"
+    ;;
+  *)
+    id="{ok_id}"
+    mkdir -p "{sd}/brain/$id" "{sd}/conversations" "{sd}/presence"
+    echo x > "{sd}/brain/$id/note.md"
+    echo x > "{sd}/conversations/$id.db"
+    echo x > "{sd}/presence/$id.lock"
+    echo ok > done.txt
+    printf '{{"conversation_id":"%s","status":"SUCCESS","structured_output":{{"status":"done","summary":"ok","files_changed":[]}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n' "$id"
+    ;;
+esac
+"#,
+        sd = state_dir.display()
+    );
+    let (_tmp1, _h1, out1) = run_fake_agy(Some(&state_dir), &script_ok);
+    assert_eq!(out1.status.code(), Some(0), "{}", String::from_utf8_lossy(&out1.stderr));
+    assert_eq!(session_exists(&state_dir, ok_id), (false, false, false));
+    assert_eq!(session_exists(&state_dir, rev_id), (false, false, false));
+    assert_eq!(session_exists(&state_dir, keep_id), (true, true, true));
+    assert!(state_dir.join("extra.txt").exists());
+
+    // Failure case using default ~/.gemini/antigravity-cli under isolated HOME
+    let fail_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let script_fail = format!(
+        r#"
+sd="$HOME/.gemini/antigravity-cli"
+id="{fail_id}"
+mkdir -p "$sd/brain/$id" "$sd/conversations" "$sd/presence"
+echo x > "$sd/brain/$id/note.md"
+echo x > "$sd/conversations/$id.db"
+echo x > "$sd/presence/$id.lock"
+mkdir -p "$sd/brain/{keep_id}"
+echo keep > "$sd/brain/{keep_id}/keep.txt"
+printf '{{"conversation_id":"%s","status":"ERROR","response":"boom"}}\n' "$id"
+exit 1
+"#
+    );
+    let (_tmp2, home2, out2) = run_fake_agy(None, &script_fail);
+    assert_eq!(out2.status.code(), Some(3), "{}", String::from_utf8_lossy(&out2.stderr));
+    let def_sd = home2.join(".gemini/antigravity-cli");
+    assert_eq!(session_exists(&def_sd, fail_id), (false, false, false));
+    assert!(def_sd.join("brain").join(keep_id).join("keep.txt").exists());
+}
+
+#[test]
+fn agy_skips_cleanup_for_non_uuid_conversation_id() {
+    let state_tmp = tempfile::tempdir().unwrap();
+    let state_dir = state_tmp.path().join("agy-state");
+    seed_session(&state_dir, "not-a-uuid");
+    let script = r#"
+printf '{"conversation_id":"not-a-uuid","status":"ERROR","response":"boom"}\n'
+exit 1
+"#;
+    let (_tmp, _h, out) = run_fake_agy(Some(&state_dir), script);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(session_exists(&state_dir, "not-a-uuid"), (true, true, true));
+}

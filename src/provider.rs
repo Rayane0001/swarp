@@ -107,6 +107,7 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
                 args.push(effort_str.into());
             }
             args.extend([
+                "--no-session-persistence".into(),
                 "--strict-mcp-config".into(),
                 "--mcp-config".into(),
                 r#"{"mcpServers":{}}"#.into(),

@@ -139,13 +139,13 @@ fn collect_z_paths(bytes: &[u8], out: &mut BTreeSet<String>) {
 /// Lists all files changed relative to `base`: committed, staged, unstaged, and untracked.
 pub fn changed(dir: &Path, base: &str) -> Result<Vec<String>> {
     let mut files = BTreeSet::new();
-    let wt_diff = git_raw(dir, ["diff", "--name-only", "-z", base])?;
+    let wt_diff = git_raw(dir, ["diff", "--no-renames", "--name-only", "-z", base])?;
     if !wt_diff.status.success() {
         bail!("git diff failed: {}", String::from_utf8_lossy(&wt_diff.stderr).trim());
     }
     collect_z_paths(&wt_diff.stdout, &mut files);
 
-    let cached_diff = git_raw(dir, ["diff", "--cached", "--name-only", "-z", base])?;
+    let cached_diff = git_raw(dir, ["diff", "--no-renames", "--cached", "--name-only", "-z", base])?;
     if !cached_diff.status.success() {
         bail!(
             "git diff --cached failed: {}",
@@ -262,7 +262,7 @@ pub fn reset_hard(dir: &Path, rev: &str) -> Result<()> {
 /// Lists paths changed between `from` and `to` commits in `dir`.
 pub fn diff_names(dir: &Path, from: &str, to: &str) -> Result<Vec<String>> {
     let range = format!("{from}..{to}");
-    let out = git_raw(dir, ["diff", "--name-only", "-z", &range])?;
+    let out = git_raw(dir, ["diff", "--no-renames", "--name-only", "-z", &range])?;
     if !out.status.success() {
         bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }

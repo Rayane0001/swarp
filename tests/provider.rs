@@ -48,6 +48,15 @@ fn claude_argv_bare() {
 }
 
 #[test]
+fn claude_argv_no_session_persistence() {
+    let c = cfg();
+    let a = argv(&c, "claude-opus", Effort::High, false, None);
+    assert!(a.contains(&"--no-session-persistence".into()), "{a:?}");
+    let ro = argv(&c, "claude-sonnet", Effort::Medium, true, Some("s1"));
+    assert!(ro.contains(&"--no-session-persistence".into()), "{ro:?}");
+}
+
+#[test]
 fn agy_effort_in_slug() {
     let c = cfg();
     let a = argv(&c, "agy-hydrogen", Effort::High, false, None);

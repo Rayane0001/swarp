@@ -73,6 +73,32 @@ fn changed_includes_untracked() {
 }
 
 #[test]
+fn changed_and_diff_names_no_renames() {
+    let (_t, p) = setup();
+    std::fs::create_dir_all(p.repo.join("tests")).unwrap();
+    std::fs::write(p.repo.join("tests/t.sh"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    git(&p.repo, &["add", "tests/t.sh"]);
+    git(&p.repo, &["commit", "-qm", "add test"]);
+
+    git::ensure_integration(&p, "demo").unwrap();
+    let (wt, base) = git::task_worktree(&p, "demo", "T1").unwrap();
+    git(&wt, &["mv", "tests/t.sh", "moved.txt"]);
+
+    let mut staged = git::changed(&wt, &base).unwrap();
+    staged.sort();
+    assert_eq!(staged, vec!["moved.txt", "tests/t.sh"]);
+
+    git(&wt, &["commit", "-qm", "rename"]);
+    let mut committed = git::changed(&wt, &base).unwrap();
+    committed.sort();
+    assert_eq!(committed, vec!["moved.txt", "tests/t.sh"]);
+
+    let mut names = git::diff_names(&wt, &base, "HEAD").unwrap();
+    names.sort();
+    assert_eq!(names, vec!["moved.txt", "tests/t.sh"]);
+}
+
+#[test]
 fn revert_restores_and_deletes() {
     let (_t, p) = setup();
     git::ensure_integration(&p, "demo").unwrap();

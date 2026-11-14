@@ -341,6 +341,21 @@ fn fail_tests(ctx: &Ctx, task_id: &str, reason: String) -> Result<()> {
     })
 }
 
+fn revert_protected(ctx: &Ctx, wt: &Path, base: &str) -> Result<Vec<String>> {
+    let protected = compile_globs(
+        ctx.cfg.protected_globs.iter().map(String::as_str),
+        false,
+    )?;
+    let reverted: Vec<String> = git::changed(wt, base)?
+        .into_iter()
+        .filter(|p| protected.is_match(p))
+        .collect();
+    if !reverted.is_empty() {
+        git::revert(wt, base, &reverted)?;
+    }
+    Ok(reverted)
+}
+
 fn step_write_tests(
     ctx: &Ctx,
     wt: &Path,
@@ -369,9 +384,13 @@ fn step_write_tests(
             .map(String::as_str),
         false,
     )?;
+    let protected_globs = compile_globs(
+        ctx.cfg.protected_globs.iter().map(String::as_str),
+        false,
+    )?;
     let outside: Vec<String> = git::changed(wt, &call_base)?
         .into_iter()
-        .filter(|p| !test_globs.is_match(p))
+        .filter(|p| protected_globs.is_match(p) || !test_globs.is_match(p))
         .collect();
     if !outside.is_empty() {
         git::revert(wt, &call_base, &outside)?;
@@ -401,6 +420,7 @@ fn step_write_tests(
     }
 
     let red = gates::run(wt, &task.verify, ctx.cfg.gate_timeout_s);
+    revert_protected(ctx, wt, &call_base)?;
     if red.ok {
         fail_tests(ctx, &task.id, "tests pass before implementation".to_string())?;
         return Ok(true);
@@ -524,9 +544,11 @@ fn step_implement(
 }
 
 fn step_run_gates(ctx: &Ctx, wt: &Path, task: &Task) -> Result<()> {
+    let gate_base = git::head(wt)?;
     let mut cmds = task.verify.clone();
     cmds.extend(ctx.cfg.gates.iter().cloned());
     let res = gates::run(wt, &cmds, ctx.cfg.gate_timeout_s);
+    revert_protected(ctx, wt, &gate_base)?;
     if res.ok {
         update_task(ctx, &task.id, "gates", "ok", |t| {
             t.rt.status = Status::Review;
@@ -548,6 +570,7 @@ fn step_review(
     task: &Task,
     limit_hits: &mut HashMap<String, u32>,
 ) -> Result<Option<TaskResult>> {
+    let call_base = git::head(wt)?;
     let runs_dir = ctx.paths.dir.join("runs").join(&task.id);
     std::fs::create_dir_all(&runs_dir)
         .with_context(|| format!("cannot create {}", runs_dir.display()))?;
@@ -569,6 +592,7 @@ fn step_review(
     else {
         return Ok(Some(TaskResult::Waiting));
     };
+    revert_protected(ctx, wt, &call_base)?;
 
     if let Some(reason) = call_res.outcome.failed {
         update_task(ctx, &task.id, "review", &format!("fail: {reason}"), |t| {
@@ -616,17 +640,32 @@ fn step_review(
     }
 
     let changed = git::changed(wt, base_sha)?;
+    let protected_globs = compile_globs(
+        ctx.cfg.protected_globs.iter().map(String::as_str),
+        false,
+    )?;
     let dep_globs = compile_globs(
         ctx.cfg.dependency_files.iter().map(String::as_str),
         true,
     )?;
+    let prot_matches: Vec<String> = changed
+        .iter()
+        .filter(|p| protected_globs.is_match(p))
+        .cloned()
+        .collect();
     let dep_matches: Vec<String> = changed
         .iter()
         .filter(|p| dep_globs.is_match(p))
         .cloned()
         .collect();
-    if !dep_matches.is_empty() {
-        let reason = format!("dependency files changed: {}", dep_matches.join(", "));
+    let reason = if !prot_matches.is_empty() {
+        Some(format!("protected paths changed: {}", prot_matches.join(", ")))
+    } else if !dep_matches.is_empty() {
+        Some(format!("dependency files changed: {}", dep_matches.join(", ")))
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
         write_escalation(&ctx.paths, task, &reason, &changed, Some(&summary))?;
         update_task(ctx, &task.id, "review", "needs_approval", |t| {
             t.rt.status = Status::NeedsApproval;
@@ -651,6 +690,7 @@ fn step_arbitrate(
     task: &Task,
     limit_hits: &mut HashMap<String, u32>,
 ) -> Result<Option<TaskResult>> {
+    let call_base = git::head(wt)?;
     let Some(call_res) = call_with_reroute(
         ctx,
         wt,
@@ -662,6 +702,7 @@ fn step_arbitrate(
     else {
         return Ok(Some(TaskResult::Waiting));
     };
+    revert_protected(ctx, wt, &call_base)?;
 
     if let Some(reason) = call_res.outcome.failed {
         let changed = git::changed(wt, base_sha)?;
@@ -722,6 +763,8 @@ fn step_merge(
     slug: &str,
     task: &Task,
 ) -> Result<Option<TaskResult>> {
+    anyhow::ensure!(task.rt.approved, "cannot merge unapproved task");
+    revert_protected(ctx, wt, &git::head(wt)?)?;
     let branch = git::task_branch(slug, &task.id);
     let merge_msg = format!("relay: {} {}", task.id, task.title);
     let int_branch = format!("relay/{slug}");

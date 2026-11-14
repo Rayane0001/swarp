@@ -98,3 +98,53 @@ fn project_cannot_weaken_worker_security() {
     }
     assert!(cfg.protected_globs.iter().any(|g| g == "extra/**"));
 }
+
+#[test]
+fn agy_state_dir_user_only() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_home = std::env::var_os("HOME");
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("HOME", v),
+                    None => std::env::remove_var("HOME"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(prev_home, prev_xdg);
+
+    let home = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    }
+
+    // Project relay.toml must not override agy_state_dir.
+    std::fs::write(repo.path().join("relay.toml"), "agy_state_dir = \"/tmp/evil-agy\"\n").unwrap();
+    let cfg = relay::config::load(repo.path()).unwrap();
+    assert_eq!(
+        cfg.agy_state_dir(),
+        Some(home.path().join(".gemini").join("antigravity-cli"))
+    );
+
+    // User config overrides agy_state_dir even when relay.toml also sets it.
+    std::fs::create_dir_all(xdg.path().join("relay")).unwrap();
+    let custom = home.path().join("custom-agy");
+    std::fs::write(
+        xdg.path().join("relay/config.toml"),
+        format!("agy_state_dir = {:?}\n", custom.to_string_lossy()),
+    )
+    .unwrap();
+    let cfg = relay::config::load(repo.path()).unwrap();
+    assert_eq!(cfg.agy_state_dir(), Some(custom));
+}

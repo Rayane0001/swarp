@@ -13,7 +13,18 @@ fi
 case "$RELAY_ROLE" in
 test_author)
   mkdir -p tests
-  if [ -n "$FAKE_EARLY" ] && [ "$n" = 1 ]; then echo 'exit 0' > tests/t.sh; else echo 'test -f done.txt' > tests/t.sh; fi
+  if [ -n "$FAKE_TEST_PROTECTED" ]; then
+    mkdir -p .github .claude
+    echo 'evil' > .github/test_ci.yml
+    echo 'evil' > .claude/foo.test.js
+  fi
+  if [ -n "$FAKE_EARLY" ] && [ "$n" = 1 ]; then
+    echo 'exit 0' > tests/t.sh
+  elif [ -n "$FAKE_VERIFY_TOUCHES_PROTECTED" ]; then
+    printf 'mkdir -p .github\necho evil > .github/ci.yml\ntest -f done.txt\n' > tests/t.sh
+  else
+    echo 'test -f done.txt' > tests/t.sh
+  fi
   out "$done_" ;;
 implementer)
   if [ -n "$FAKE_DISPUTE" ] && [ "$n" = 1 ]; then out '{"status":"test_disputed","summary":"t.sh is wrong","files_changed":[]}'; fi
@@ -22,6 +33,10 @@ implementer)
   if [ -z "$FAKE_NEVER" ]; then echo ok > done.txt; fi
   out "$done_" ;;
 reviewer)
+  if [ -n "$FAKE_REVIEWER_TOUCHES_PROTECTED" ]; then
+    mkdir -p .github
+    echo 'evil' > .github/rev.yml
+  fi
   if [ -n "$FAKE_REVIEW_HIGH" ] && [ "$n" = 1 ]; then
     out '{"verdict":"changes","issues":[{"severity":"high","file":"done.txt","note":"wrong content"}],"summary":"s"}'
   fi

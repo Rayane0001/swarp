@@ -42,6 +42,28 @@ pub struct Config {
     pub env_allow: Vec<String>,
     #[serde(default)]
     pub fake_command: Option<String>,
+    #[serde(default)]
+    pub agy_state_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// Returns the Antigravity state directory (`agy_state_dir`, defaulting to `~/.gemini/antigravity-cli`).
+    pub fn agy_state_dir(&self) -> Option<PathBuf> {
+        match &self.agy_state_dir {
+            Some(p) if !p.as_os_str().is_empty() => {
+                if let Some(s) = p.to_str()
+                    && let Some(rest) = s.strip_prefix("~/")
+                {
+                    return dirs::home_dir().map(|h| h.join(rest));
+                }
+                if p == Path::new("~") {
+                    return dirs::home_dir();
+                }
+                Some(p.clone())
+            }
+            _ => dirs::home_dir().map(|h| h.join(".gemini").join("antigravity-cli")),
+        }
+    }
 }
 
 /// `$XDG_CONFIG_HOME/relay/config.toml` (or the platform equivalent).
@@ -58,7 +80,7 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
 }
 
 /// Keys a repository's own `relay.toml` may not set: they decide what workers can reach.
-const USER_ONLY: [&str; 2] = ["fake_command", "env_allow"];
+const USER_ONLY: [&str; 3] = ["fake_command", "env_allow", "agy_state_dir"];
 
 /// defaults ← user config ← `<repo>/relay.toml`. The project layer cannot set [`USER_ONLY`] keys and
 /// can only add to `protected_globs`.
