@@ -174,3 +174,23 @@ fn env_strips_keys() {
     }
     assert!(has("PATH"));
 }
+
+#[test]
+fn agy_parses_json_from_response_when_structured_output_absent() {
+    let single = r#"{"conversation_id":"8f4dd4fd-7a05-47d8-95e5-1091a5debbd9","status":"SUCCESS","response":"{\"status\":\"done\",\"summary\":\"ok\",\"files_changed\":[\"x.txt\"]}\n","usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0}}"#;
+    let p = provider::parse(Provider::Agy, single);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["status"], "done");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "x.txt");
+
+    let multi_turn = r#"{"conversation_id":"011bf159-6964-4269-8bc2-96b3e6e1d3fe","status":"SUCCESS","response":"{\"status\":\"done\",\"summary\":\"first\",\"files_changed\":[]}\nThe task is complete.\n\n{\"status\":\"done\",\"summary\":\"final\",\"files_changed\":[\"x.txt\"]}\n","num_turns":4,"usage":{"input_tokens":20,"output_tokens":10,"cache_read_tokens":5}}"#;
+    let p = provider::parse(Provider::Agy, multi_turn);
+    assert!(p.error.is_none(), "{:?}", p.error);
+    assert_eq!(p.structured.as_ref().unwrap()["summary"], "final");
+    assert_eq!(p.structured.as_ref().unwrap()["files_changed"][0], "x.txt");
+
+    let plain = r#"{"conversation_id":"c1","status":"SUCCESS","response":"not json at all"}"#;
+    let p = provider::parse(Provider::Agy, plain);
+    assert!(p.structured.is_none());
+    assert_eq!(p.error.as_deref(), Some("missing structured_output"));
+}

@@ -264,6 +264,25 @@ pub fn call(
     resume: Option<&str>,
     degraded: bool,
 ) -> Outcome {
+    let guard_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("relay"));
+    call_with_guard(cfg, p, wt, task, role, model, effort, prompt, resume, degraded, &guard_bin)
+}
+
+/// Like [`call`], using `guard_bin` as the executable path in PreToolUse guard hooks.
+#[allow(clippy::too_many_arguments)]
+pub fn call_with_guard(
+    cfg: &Config,
+    p: &Paths,
+    wt: &Path,
+    task: &Task,
+    role: Role,
+    model: usize,
+    effort: Effort,
+    prompt: &str,
+    resume: Option<&str>,
+    degraded: bool,
+    guard_bin: &Path,
+) -> Outcome {
     let t0 = Instant::now();
     let model_cfg = &cfg.models[model];
     let r_str = role_str(role);
@@ -302,10 +321,8 @@ pub fn call(
             None => prep_err = Some("missing fake_command".to_string()),
         },
         Provider::Claude | Provider::Agy => {
-            let guard_bin =
-                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("relay"));
             if model_cfg.provider == Provider::Agy
-                && let Err(e) = setup_agy(wt, &guard_bin)
+                && let Err(e) = setup_agy(wt, guard_bin)
             {
                 prep_err = Some(format!("setup_agy: {e:#}"));
             }
@@ -317,7 +334,7 @@ pub fn call(
                     schema: prompts::schema(role),
                     resume,
                     read_only,
-                    guard_bin: &guard_bin,
+                    guard_bin,
                 };
                 let argv = provider::argv(&spec);
                 let mut cmd = Command::new(&argv[0]);

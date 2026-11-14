@@ -313,3 +313,33 @@ exit 1
     assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(session_exists(&state_dir, "not-a-uuid"), (true, true, true));
 }
+
+#[test]
+fn call_with_guard_uses_explicit_guard_bin() {
+    let mut e = env("");
+    e.cfg.models = vec![ModelCfg {
+        id: "agy-h".into(),
+        provider: Provider::Agy,
+        model: "m".into(),
+        tier: 2,
+        family: "gemini".into(),
+        pool: "Gemini Models".into(),
+    }];
+    e.cfg.env_allow.clear();
+    let guard = std::path::Path::new("/custom/bin/relay-guard");
+    let _ = worker::call_with_guard(
+        &e.cfg,
+        &e.p,
+        &e.p.repo,
+        &e.task,
+        Role::Implementer,
+        0,
+        Effort::Medium,
+        "p",
+        None,
+        false,
+        guard,
+    );
+    let hooks = std::fs::read_to_string(e.p.repo.join(".agents/hooks.json")).unwrap();
+    assert!(hooks.contains("'/custom/bin/relay-guard' guard --format agy"), "{hooks}");
+}

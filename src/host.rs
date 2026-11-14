@@ -187,7 +187,7 @@ fn install_claude_settings(home: &Path) -> Result<Option<PathBuf>> {
 pub fn install(host: Host, home: &Path) -> Result<Vec<PathBuf>> {
     let (host_str, skills_root) = match host {
         Host::Claude => ("claude", home.join(".claude").join("skills")),
-        Host::Agy => ("agy", home.join(".agents").join("skills")),
+        Host::Agy => ("agy", home.join(".gemini").join("config").join("skills")),
     };
 
     let mut written = Vec::new();

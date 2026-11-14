@@ -264,6 +264,25 @@ fn parse_claude(stdout: &str) -> Parsed {
     }
 }
 
+fn extract_last_json_object(s: &str) -> Option<Value> {
+    let mut last = None;
+    let mut i = 0;
+    while let Some(rel) = s[i..].find('{') {
+        let start = i + rel;
+        let mut de = serde_json::Deserializer::from_str(&s[start..]).into_iter::<Value>();
+        match de.next() {
+            Some(Ok(v)) if v.is_object() => {
+                last = Some(v);
+                i = start + de.byte_offset().max(1);
+            }
+            _ => {
+                i = start + 1;
+            }
+        }
+    }
+    last
+}
+
 fn parse_agy(stdout: &str) -> Parsed {
     let val: Value = match serde_json::from_str::<Value>(stdout) {
         Ok(v) if v.is_object() => v,
@@ -306,6 +325,7 @@ fn parse_agy(stdout: &str) -> Parsed {
         val.get("structured_output")
             .cloned()
             .filter(|v| !v.is_null())
+            .or_else(|| extract_last_json_object(resp_text))
     } else {
         None
     };

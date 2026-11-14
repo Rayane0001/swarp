@@ -88,9 +88,16 @@ fn install_agy_writes_skills() {
     let home = tempfile::tempdir().unwrap();
     let written = host::install(Host::Agy, home.path()).unwrap();
     assert_eq!(written.len(), 3);
-    let run = std::fs::read_to_string(home.path().join(".agents/skills/relay-run/SKILL.md")).unwrap();
+    for name in ["plan", "run", "status"] {
+        assert!(
+            home.path().join(format!(".gemini/config/skills/relay-{name}/SKILL.md")).is_file(),
+            "missing relay-{name} under .gemini/config/skills"
+        );
+    }
+    let run = std::fs::read_to_string(home.path().join(".gemini/config/skills/relay-run/SKILL.md")).unwrap();
     assert!(run.contains("relay run --host agy"));
     assert!(!home.path().join(".claude").exists());
+    assert!(!home.path().join(".agents").exists());
 }
 
 #[test]
