@@ -37,6 +37,11 @@ pub fn paths(start: &Path) -> Result<Paths> {
     let parent = repo.parent().context("repository has no parent directory")?;
     let name = repo.file_name().context("repository has no directory name")?;
     let dir = repo.join(".relay");
+    if let Ok(m) = std::fs::symlink_metadata(&dir)
+        && !m.is_dir()
+    {
+        bail!("{} must be a directory, not a symlink or file", dir.display());
+    }
     let wt_root = parent.join(".relay-wt").join(name);
     Ok(Paths { repo, dir, wt_root })
 }

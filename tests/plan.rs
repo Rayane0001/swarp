@@ -147,3 +147,24 @@ fn not_git_exits_2() {
     assert!(err.contains("not a git repository"), "{err}");
     assert_eq!(err.trim().lines().count(), 1, "{err}");
 }
+
+#[test]
+fn task_id_restricted() {
+    for bad in ["", "../x", "a b", "a|b", "-x", "a/b", "x\n"] {
+        let errs = plan::validate(&parse(plan_json(vec![task_json(bad, &[])]))).expect_err(bad);
+        assert!(errs.iter().any(|e| e.contains("invalid task id")), "{bad:?}: {errs:?}");
+    }
+    assert!(plan::validate(&parse(plan_json(vec![task_json("T1_a-2", &[])]))).is_ok());
+    assert!(plan::schema().to_string().contains("[A-Za-z0-9_-]"));
+}
+
+#[test]
+fn relay_symlink_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, r.join(".relay")).unwrap();
+    let e = relay::state::paths(&r).err().expect("symlinked .relay must be refused");
+    assert!(e.to_string().contains(".relay"), "{e}");
+}

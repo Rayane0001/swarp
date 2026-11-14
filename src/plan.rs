@@ -85,6 +85,14 @@ fn valid_slug(slug: &str) -> bool {
             .all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
+/// Task ids become branch names and path components.
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=41).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 pub fn validate(p: &Plan) -> std::result::Result<(), Vec<String>> {
     let mut errs = Vec::new();
     if !valid_slug(&p.slug) {
@@ -99,8 +107,8 @@ pub fn validate(p: &Plan) -> std::result::Result<(), Vec<String>> {
 
     let mut by_id: HashMap<&str, &Task> = HashMap::new();
     for t in &p.tasks {
-        if t.id.trim().is_empty() {
-            errs.push("task id must not be empty".to_string());
+        if !valid_id(&t.id) {
+            errs.push(format!("invalid task id {:?}: must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,40}}$", t.id));
             continue;
         }
         if by_id.insert(t.id.as_str(), t).is_some() {
@@ -244,7 +252,7 @@ pub fn schema() -> serde_json::Value {
                     "additionalProperties": false,
                     "required": ["id", "title", "goal", "acceptance", "verify"],
                     "properties": {
-                        "id": { "type": "string", "minLength": 1 },
+                        "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$" },
                         "title": { "type": "string", "minLength": 1 },
                         "goal": { "type": "string", "minLength": 1 },
                         "acceptance": {
