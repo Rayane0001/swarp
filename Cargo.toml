@@ -1,0 +1,28 @@
+[package]
+name = "agent-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Runs an approved plan through headless claude/agy workers, routed by subscription quota."
+
+[[bin]]
+name = "relay"
+path = "src/main.rs"
+
+[lib]
+name = "relay"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+wait-timeout = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,61 @@
+# Embedded defaults. Override in ~/.config/relay/config.toml or <repo>/relay.toml.
+# Scalar keys override; a `models` array replaces this one entirely. Order is the tie-break order.
+min_left = 0.10
+host_reserve = 0.30
+max_attempts = 4
+parallel = 2
+worker_timeout_s = 3600
+gate_timeout_s = 1800
+gates = []
+test_globs = ["tests/**", "test/**", "**/*_test.*", "**/test_*.*", "**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
+protected_globs = [".relay/**", ".agents/**", ".claude/**", ".github/**", ".gitlab-ci.yml"]
+dependency_files = ["Cargo.toml", "package.json", "pyproject.toml", "requirements*.txt", "go.mod", "Gemfile", "pom.xml", "build.gradle*"]
+env_allow = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+
+[[models]]
+id = "agy-opus"
+provider = "agy"
+model = "claude-opus-5-5-{effort}"
+tier = 1
+family = "claude"
+pool = "Claude and GPT models"
+
+[[models]]
+id = "claude-opus"
+provider = "claude"
+model = "opus"
+tier = 1
+family = "claude"
+pool = "claude"
+
+[[models]]
+id = "agy-hydrogen"
+provider = "agy"
+model = "gemini-4-hydrogen-{effort}"
+tier = 2
+family = "gemini"
+pool = "Gemini Models"
+
+[[models]]
+id = "agy-argon"
+provider = "agy"
+model = "gemini-4-argon-{effort}"
+tier = 2
+family = "gemini"
+pool = "Gemini 4 Argon"
+
+[[models]]
+id = "agy-sonnet"
+provider = "agy"
+model = "claude-sonnet-5-5-{effort}"
+tier = 2
+family = "claude"
+pool = "Claude and GPT models"
+
+[[models]]
+id = "claude-sonnet"
+provider = "claude"
+model = "sonnet"
+tier = 2
+family = "claude"
+pool = "claude"

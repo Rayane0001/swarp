@@ -1,0 +1,71 @@
+use std::sync::Mutex;
+
+static ENV: Mutex<()> = Mutex::new(());
+
+fn with_xdg<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", dir) };
+    f()
+}
+
+#[test]
+fn defaults_parse() {
+    let xdg = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cfg = with_xdg(xdg.path(), || relay::config::load(repo.path()).unwrap());
+    assert!(cfg.models.iter().any(|m| m.tier == 1));
+    assert!(cfg.models.iter().any(|m| m.tier == 2));
+    assert_eq!(cfg.max_attempts, 4);
+    assert_eq!(cfg.host_reserve, 0.30);
+}
+
+#[test]
+fn project_overrides_gates() {
+    let xdg = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("relay.toml"), "gates = [\"true\"]\n").unwrap();
+    let (cfg, base) = with_xdg(xdg.path(), || {
+        let empty = tempfile::tempdir().unwrap();
+        (relay::config::load(repo.path()).unwrap(), relay::config::load(empty.path()).unwrap())
+    });
+    assert_eq!(cfg.gates, vec!["true".to_string()]);
+    assert_eq!(cfg.models, base.models);
+}
+
+#[test]
+fn user_models_replace_defaults() {
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(xdg.path().join("relay")).unwrap();
+    std::fs::write(
+        xdg.path().join("relay/config.toml"),
+        "[[models]]\nid = \"x\"\nprovider = \"fake\"\nmodel = \"m\"\ntier = 1\nfamily = \"f\"\npool = \"p\"\n",
+    )
+    .unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let cfg = with_xdg(xdg.path(), || relay::config::load(repo.path()).unwrap());
+    assert_eq!(cfg.models.len(), 1);
+    assert_eq!(cfg.models[0].provider, relay::config::Provider::Fake);
+}
+
+#[test]
+fn no_model_ids_in_src() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out)
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p)
+            }
+        }
+    }
+    let mut files = vec![];
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    assert!(!files.is_empty());
+    for f in files {
+        let s = std::fs::read_to_string(&f).unwrap();
+        for bad in ["\"gemini-", "\"opus", "\"sonnet"] {
+            assert!(!s.contains(bad), "{} contains {bad}", f.display());
+        }
+    }
+}
