@@ -183,6 +183,99 @@ fn has_var_expansion(cmd: &str) -> bool {
     false
 }
 
+/// Removes POSIX line continuations (`\` + `\n` or `\r\n`) outside single quotes.
+fn strip_line_continuations(cmd: &str) -> String {
+    let chars: Vec<char> = cmd.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+
+    while i < n {
+        let ch = chars[i];
+        if in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            if i + 1 < n && chars[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                i += 3;
+                continue;
+            }
+            out.push(ch);
+            if i + 1 < n {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_dq = !in_dq;
+        } else if ch == '\'' && !in_dq {
+            in_sq = true;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Detects command substitution (`$(`, backticks) outside single quotes and process substitution (`<(`, `>(`) unquoted.
+fn has_command_substitution(cmd: &str) -> bool {
+    let chars: Vec<char> = cmd.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+
+    while i < n {
+        let ch = chars[i];
+        if in_sq {
+            if ch == '\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '`' {
+            return true;
+        }
+        if ch == '$' && i + 1 < n && chars[i + 1] == '(' {
+            return true;
+        }
+        if !in_dq && (ch == '<' || ch == '>') && i + 1 < n && chars[i + 1] == '(' {
+            return true;
+        }
+        if ch == '\\' {
+            // Do not skip `$(` or `` ` `` even after `\` to fail closed on backslash-parity tricks.
+            if i + 1 < n && matches!(chars[i + 1], '"' | '\'' | '\\') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_dq = !in_dq;
+        } else if ch == '\'' && !in_dq {
+            in_sq = true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_env_assign(tok: &str) -> bool {
     let Some((name, _)) = tok.split_once('=') else {
         return false;
@@ -349,13 +442,43 @@ fn read_shell_word(chars: &[char], mut i: usize) -> (String, usize) {
     (word, i)
 }
 
-/// Splits `cmd` into quote-aware segments and unquoted words for `tee` target inspection.
-fn quote_aware_segments(cmd: &str) -> Vec<Vec<String>> {
+#[derive(Debug)]
+struct Segment {
+    toks: Vec<String>,
+    piped_in: bool,
+    has_here_input: bool,
+    has_stdin_redir: bool,
+}
+
+/// Splits `cmd` into quote-aware segments and records pipe/stdin-redirection metadata.
+fn quote_aware_segments(cmd: &str) -> Vec<Segment> {
     let chars: Vec<char> = cmd.chars().collect();
     let n = chars.len();
     let mut i = 0;
     let mut segs = Vec::new();
     let mut cur = Vec::new();
+    let mut piped_in = false;
+    let mut cur_piped_in = false;
+    let mut has_here_input = false;
+    let mut has_stdin_redir = false;
+
+    let flush = |segs: &mut Vec<Segment>,
+                 cur: &mut Vec<String>,
+                 cur_piped_in: &mut bool,
+                 has_here_input: &mut bool,
+                 has_stdin_redir: &mut bool| {
+        if !cur.is_empty() {
+            segs.push(Segment {
+                toks: std::mem::take(cur),
+                piped_in: *cur_piped_in,
+                has_here_input: *has_here_input,
+                has_stdin_redir: *has_stdin_redir,
+            });
+            *cur_piped_in = false;
+            *has_here_input = false;
+            *has_stdin_redir = false;
+        }
+    };
 
     while i < n {
         let ch = chars[i];
@@ -363,16 +486,103 @@ fn quote_aware_segments(cmd: &str) -> Vec<Vec<String>> {
             i += 1;
             continue;
         }
-        if matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '`' | '$' | '\n' | '\r') {
+        if ch == '|' {
+            flush(
+                &mut segs,
+                &mut cur,
+                &mut cur_piped_in,
+                &mut has_here_input,
+                &mut has_stdin_redir,
+            );
+            if i + 1 < n && chars[i + 1] == '|' {
+                piped_in = false;
+                i += 2;
+            } else if i + 1 < n && chars[i + 1] == '&' {
+                piped_in = true;
+                i += 2;
+            } else {
+                piped_in = true;
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(ch, '\n' | '\r') {
             if !cur.is_empty() {
-                segs.push(std::mem::take(&mut cur));
+                flush(
+                    &mut segs,
+                    &mut cur,
+                    &mut cur_piped_in,
+                    &mut has_here_input,
+                    &mut has_stdin_redir,
+                );
+                piped_in = false;
             }
             i += 1;
             continue;
         }
-        if ch == '>' || ch == '<' {
+        if matches!(ch, '(' | '{') {
+            if !cur.is_empty() {
+                flush(
+                    &mut segs,
+                    &mut cur,
+                    &mut cur_piped_in,
+                    &mut has_here_input,
+                    &mut has_stdin_redir,
+                );
+                piped_in = false;
+            }
             i += 1;
             continue;
+        }
+        if matches!(ch, ';' | '&' | ')' | '}' | '`' | '$') {
+            flush(
+                &mut segs,
+                &mut cur,
+                &mut cur_piped_in,
+                &mut has_here_input,
+                &mut has_stdin_redir,
+            );
+            piped_in = false;
+            has_here_input = false;
+            has_stdin_redir = false;
+            i += 1;
+            continue;
+        }
+        if ch == '>' {
+            if cur.is_empty() {
+                cur_piped_in = piped_in;
+                piped_in = false;
+            }
+            if i + 1 < n && matches!(chars[i + 1], '>' | '|' | '&') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '<' {
+            if cur.is_empty() {
+                cur_piped_in = piped_in;
+                piped_in = false;
+            }
+            if i + 2 < n && chars[i + 1] == '<' && chars[i + 2] == '<' {
+                has_here_input = true;
+                i += 3;
+            } else if i + 1 < n && chars[i + 1] == '<' {
+                has_here_input = true;
+                i += 2;
+            } else if i + 1 < n && matches!(chars[i + 1], '>' | '&') {
+                has_stdin_redir = true;
+                i += 2;
+            } else {
+                has_stdin_redir = true;
+                i += 1;
+            }
+            continue;
+        }
+        if cur.is_empty() {
+            cur_piped_in = piped_in;
+            piped_in = false;
         }
         let (word, next_i) = read_shell_word(&chars, i);
         if !word.is_empty() || matches!(ch, '"' | '\'') {
@@ -380,9 +590,154 @@ fn quote_aware_segments(cmd: &str) -> Vec<Vec<String>> {
         }
         i = next_i.max(i + 1);
     }
-    if !cur.is_empty() {
-        segs.push(cur);
+    flush(
+        &mut segs,
+        &mut cur,
+        &mut cur_piped_in,
+        &mut has_here_input,
+        &mut has_stdin_redir,
+    );
+    segs
+}
+
+/// Replaces boundary-matched occurrences of `worktree` containing spaces or shell separators with `.`
+/// in the quote-stripped string so valid worktree paths with spaces/`&` are not falsely split.
+fn replace_worktree_in_flattened(flattened: &str, worktree: &Path) -> String {
+    let norm_wt = lexical_normalize(worktree);
+    let wt = norm_wt.to_string_lossy();
+    if wt.is_empty()
+        || wt == "/"
+        || !wt.contains(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '`' | '(' | ')' | '{' | '}' | '$')
+        })
+    {
+        return flattened.to_string();
     }
+    let is_left_boundary = |b: u8| {
+        b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b'{' | b'=' | b':' | b'<' | b'>')
+    };
+    let is_right_boundary = |b: u8| {
+        b == b'/'
+            || b.is_ascii_whitespace()
+            || matches!(b, b';' | b'&' | b'|' | b')' | b'}' | b'<' | b'>' | b'$' | b'`')
+    };
+
+    let mut out = String::with_capacity(flattened.len());
+    let bytes = flattened.as_bytes();
+    let wt_bytes = wt.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(wt_bytes) {
+            let left_ok = i == 0 || is_left_boundary(bytes[i - 1]);
+            let after = i + wt_bytes.len();
+            let right_ok = after == bytes.len() || is_right_boundary(bytes[after]);
+            if left_ok && right_ok {
+                out.push('.');
+                i = after;
+                continue;
+            }
+        }
+        let ch = flattened[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Fail-closed quote-stripping view of `cmd`, preserving pipe metadata.
+fn stripped_segments(flattened: &str, worktree: &Path) -> Vec<Segment> {
+    let normalized = replace_worktree_in_flattened(flattened, worktree);
+    let chars: Vec<char> = normalized.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut segs = Vec::new();
+    let mut cur_seg = Vec::new();
+    let mut cur_tok = String::new();
+    let mut piped_in = false;
+    let mut cur_piped_in = false;
+
+    let push_tok = |cur_seg: &mut Vec<String>,
+                    cur_tok: &mut String,
+                    cur_piped_in: &mut bool,
+                    piped_in: &mut bool| {
+        if !cur_tok.is_empty() {
+            if cur_seg.is_empty() {
+                *cur_piped_in = *piped_in;
+                *piped_in = false;
+            }
+            cur_seg.push(std::mem::take(cur_tok));
+        }
+    };
+    let flush_seg = |segs: &mut Vec<Segment>, cur_seg: &mut Vec<String>, cur_piped_in: &mut bool| {
+        if !cur_seg.is_empty() {
+            segs.push(Segment {
+                toks: std::mem::take(cur_seg),
+                piped_in: *cur_piped_in,
+                has_here_input: false,
+                has_stdin_redir: false,
+            });
+            *cur_piped_in = false;
+        }
+    };
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '>' && i + 1 < n && chars[i + 1] == '|' {
+            // `>|` is noclobber redirection, not a pipe.
+            cur_tok.push_str(">|");
+            i += 2;
+            continue;
+        }
+        if ch == '|' {
+            push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+            flush_seg(&mut segs, &mut cur_seg, &mut cur_piped_in);
+            if i + 1 < n && chars[i + 1] == '|' {
+                piped_in = false;
+                i += 2;
+            } else if i + 1 < n && chars[i + 1] == '&' {
+                piped_in = true;
+                i += 2;
+            } else {
+                piped_in = true;
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(ch, '\n' | '\r') {
+            push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+            if !cur_seg.is_empty() {
+                flush_seg(&mut segs, &mut cur_seg, &mut cur_piped_in);
+                piped_in = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, '(' | '{') {
+            push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+            if !cur_seg.is_empty() {
+                flush_seg(&mut segs, &mut cur_seg, &mut cur_piped_in);
+                piped_in = false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, ';' | '&' | '`' | ')' | '}' | '$') {
+            push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+            flush_seg(&mut segs, &mut cur_seg, &mut cur_piped_in);
+            piped_in = false;
+            i += 1;
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+            i += 1;
+            continue;
+        }
+        cur_tok.push(ch);
+        i += 1;
+    }
+    push_tok(&mut cur_seg, &mut cur_tok, &mut cur_piped_in, &mut piped_in);
+    flush_seg(&mut segs, &mut cur_seg, &mut cur_piped_in);
     segs
 }
 
@@ -403,37 +758,678 @@ fn check_tee_targets(toks: &[String], worktree: &Path, protected: &GlobSet) -> R
     Ok(())
 }
 
-fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), String> {
-    check_command_depth(cmd, worktree, protected, 0)
+fn is_shell(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "csh" | "tcsh" | "fish" | "pwsh"
+    )
 }
 
-fn check_command_depth(
-    cmd: &str,
+fn is_posix_like_shell(name: &str) -> bool {
+    matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash")
+}
+
+fn has_version_suffix(name: &str, prefix: &str) -> bool {
+    name == prefix
+        || (name.starts_with(prefix)
+            && name[prefix.len()..]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn is_python(name: &str) -> bool {
+    name == "pypy" || name == "pypy3" || has_version_suffix(name, "python")
+}
+
+fn is_perl(name: &str) -> bool {
+    has_version_suffix(name, "perl")
+}
+
+fn is_ruby(name: &str) -> bool {
+    has_version_suffix(name, "ruby")
+}
+
+fn is_node(name: &str) -> bool {
+    matches!(name, "node" | "nodejs")
+}
+
+fn is_interpreter_or_shell(name: &str) -> bool {
+    is_shell(name)
+        || is_python(name)
+        || is_perl(name)
+        || is_ruby(name)
+        || is_node(name)
+        || matches!(name, "deno" | "bun" | "php" | "lua" | "luajit")
+}
+
+/// Resolves the actual executed command basename after env assignments and command wrappers.
+fn unwrap_exec_command(toks: &[String]) -> Option<&str> {
+    let mut idx = 0;
+    while idx < toks.len() {
+        while idx < toks.len() && is_env_assign(&toks[idx]) {
+            idx += 1;
+        }
+        let tok = toks.get(idx)?;
+        let cmd = tok.rsplit('/').next().unwrap_or(tok.as_str());
+        match cmd {
+            "env" => {
+                idx += 1;
+                while idx < toks.len() {
+                    let arg = &toks[idx];
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-" || is_env_assign(arg) {
+                        idx += 1;
+                        continue;
+                    }
+                    if matches!(arg.as_str(), "-u" | "--unset" | "-a" | "--argv0" | "-C" | "--chdir") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "command" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if toks[idx].contains('v') || toks[idx].contains('V') {
+                        return None;
+                    }
+                    idx += 1;
+                }
+            }
+            "exec" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if toks[idx] == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+            "nohup" | "time" | "setsid" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(toks[idx].as_str(), "-n" | "--adjustment") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(toks[idx].as_str(), "-k" | "--kill-after" | "-s" | "--signal") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                // Skip duration positional argument.
+                if idx < toks.len() {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(toks[idx].as_str(), "-i" | "-o" | "-e") {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+            "xargs" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        toks[idx].as_str(),
+                        "-a" | "-d"
+                            | "-E"
+                            | "-I"
+                            | "-L"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "--arg-file"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--replace"
+                            | "--max-lines"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-chars"
+                            | "--process-slot-var"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+            "sudo" => {
+                idx += 1;
+                while idx < toks.len() && toks[idx].starts_with('-') {
+                    if toks[idx] == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        toks[idx].as_str(),
+                        "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-U"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                }
+            }
+            _ => return Some(cmd),
+        }
+    }
+    None
+}
+
+/// Validates a `sh`/`bash`/`dash`/`zsh`/`ksh`/`ash` invocation, denying any option layout
+/// whose `-c` script cannot be located with certainty and recursively checking located scripts.
+fn check_shell_invocation(
+    name: &str,
+    args: &[String],
     worktree: &Path,
     protected: &GlobSet,
     depth: u8,
 ) -> Result<(), String> {
-    if depth > 8 {
-        return Err("shell nesting too deep".into());
-    }
-    if contains_credential(cmd) {
-        return Err("credential paths are denied".into());
-    }
-    let flattened: String = cmd.chars().filter(|c| !matches!(c, '\\' | '"' | '\'')).collect();
-    if contains_credential(&flattened) {
-        return Err("credential paths are denied".into());
-    }
-    if has_var_expansion(cmd) {
-        return Err("variable expansion is not allowed".into());
-    }
-    check_redirections(cmd, worktree, protected)?;
+    let mut has_c = false;
+    let mut script: Option<&str> = None;
+    let mut after_dd = false;
+    let mut idx = 0;
 
-    let segs = quote_aware_segments(cmd);
-    for toks in &segs {
+    while idx < args.len() {
+        let tok = &args[idx];
+        idx += 1;
+
+        if !after_dd && tok == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && (tok == "--rcfile" || tok == "--init-file") {
+            let val = args
+                .get(idx)
+                .ok_or_else(|| format!("{name} {tok} missing argument"))?;
+            idx += 1;
+            if val != "/dev/null" {
+                return Err(format!("{name} {tok} {val:?} is not allowed"));
+            }
+            continue;
+        }
+        if !after_dd
+            && let Some(val) = tok
+                .strip_prefix("--rcfile=")
+                .or_else(|| tok.strip_prefix("--init-file="))
+        {
+            if val != "/dev/null" {
+                return Err(format!("{name} option {tok:?} is not allowed"));
+            }
+            continue;
+        }
+        if !after_dd && tok.starts_with("--") {
+            if matches!(
+                tok.as_str(),
+                "--login"
+                    | "--noprofile"
+                    | "--norc"
+                    | "--posix"
+                    | "--restricted"
+                    | "--verbose"
+                    | "--noediting"
+                    | "--debug"
+                    | "--debugger"
+                    | "--dump-strings"
+                    | "--dump-po-strings"
+                    | "--pretty-print"
+                    | "--help"
+                    | "--version"
+            ) {
+                continue;
+            }
+            return Err(format!("{name} unrecognized option {tok:?}"));
+        }
+        if !after_dd && (tok == "-" || tok == "+") {
+            return Err(format!("{name} ambiguous option {tok:?}"));
+        }
+        if !after_dd && (tok.starts_with('-') || tok.starts_with('+')) {
+            let is_minus = tok.starts_with('-');
+            let mut takes_opt_arg = false;
+            for ch in tok[1..].chars() {
+                match ch {
+                    'c' if is_minus => {
+                        if has_c {
+                            return Err(format!("{name} duplicate -c"));
+                        }
+                        has_c = true;
+                    }
+                    'o' | 'O' => {
+                        if takes_opt_arg {
+                            return Err(format!("{name} ambiguous option cluster {tok:?}"));
+                        }
+                        takes_opt_arg = true;
+                    }
+                    'a' | 'b' | 'e' | 'f' | 'h' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r'
+                    | 's' | 't' | 'u' | 'v' | 'x' | 'B' | 'C' | 'E' | 'H' | 'P' => {}
+                    'D' | 'T' if name == "bash" => {}
+                    'q' | 'I' if matches!(name, "sh" | "dash") => {}
+                    _ => {
+                        return Err(format!("{name} unrecognized option flag '-{ch}' in {tok:?}"));
+                    }
+                }
+            }
+            if takes_opt_arg {
+                let opt_name = args
+                    .get(idx)
+                    .ok_or_else(|| format!("{name} option {tok:?} missing argument"))?;
+                idx += 1;
+                if opt_name.starts_with('-') || opt_name.starts_with('+') {
+                    return Err(format!("{name} ambiguous option argument {opt_name:?}"));
+                }
+            }
+            continue;
+        }
+        if has_c {
+            script = Some(tok.as_str());
+        }
+        break;
+    }
+
+    if has_c {
+        let s = script.ok_or_else(|| format!("{name} -c missing script"))?;
+        check_command_depth(s, worktree, protected, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn check_python_args(name: &str, args: &[String]) -> Result<(), String> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        idx += 1;
+        if tok == "--" || !tok.starts_with('-') {
+            break;
+        }
+        if tok == "-" {
+            return Err(format!("{name} stdin execution is not allowed"));
+        }
+        if tok.starts_with("--") {
+            if tok == "--check-hash-based-pycs" {
+                idx += 1;
+                continue;
+            }
+            if tok.starts_with("--check-hash-based-pycs=")
+                || matches!(
+                    tok.as_str(),
+                    "--help" | "--version" | "--help-all" | "--help-env" | "--help-xoptions"
+                )
+            {
+                continue;
+            }
+            return Err(format!("{name} option {tok:?} is not allowed"));
+        }
+        let mut chars = tok[1..].chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'c' => return Err(format!("{name} -c inline code is not allowed")),
+                'm' => return Ok(()),
+                'W' | 'X' | 'Q' => {
+                    if chars.peek().is_none() {
+                        idx += 1;
+                    }
+                    break;
+                }
+                'b' | 'B' | 'd' | 'E' | 'h' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u'
+                | 'v' | 'V' | 'x' | '?' => {}
+                _ => return Err(format!("{name} option {tok:?} is not allowed")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_perl_args(name: &str, args: &[String]) -> Result<(), String> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        idx += 1;
+        if tok == "--" || !tok.starts_with('-') {
+            break;
+        }
+        if tok == "-" {
+            return Err(format!("{name} stdin execution is not allowed"));
+        }
+        if tok.starts_with("--") {
+            if matches!(tok.as_str(), "--help" | "--version") {
+                continue;
+            }
+            return Err(format!("{name} option {tok:?} is not allowed"));
+        }
+        let mut chars = tok[1..].chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'e' | 'E' => return Err(format!("{name} -{ch} inline code is not allowed")),
+                'I' | 'F' => {
+                    if chars.peek().is_none() {
+                        idx += 1;
+                    }
+                    break;
+                }
+                '0' | 'C' | 'd' | 'D' | 'i' | 'l' | 'm' | 'M' | 'V' | 'x' => break,
+                'a' | 'c' | 'f' | 'g' | 'n' | 'p' | 's' | 'S' | 't' | 'T' | 'u' | 'U' | 'v'
+                | 'w' | 'W' | 'X' | 'h' => {}
+                _ => return Err(format!("{name} option {tok:?} is not allowed")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ruby_args(name: &str, args: &[String]) -> Result<(), String> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        idx += 1;
+        if tok == "--" || !tok.starts_with('-') {
+            break;
+        }
+        if tok == "-" {
+            return Err(format!("{name} stdin execution is not allowed"));
+        }
+        if tok.starts_with("--") {
+            if matches!(
+                tok.as_str(),
+                "--encoding"
+                    | "--external-encoding"
+                    | "--internal-encoding"
+                    | "--backtrace-limit"
+                    | "--disable"
+                    | "--enable"
+                    | "--dump"
+                    | "--crash-report"
+            ) {
+                idx += 1;
+                continue;
+            }
+            if tok.contains('=')
+                || matches!(
+                    tok.as_str(),
+                    "--jit" | "--yjit" | "--zjit" | "--debug" | "--copyright" | "--help" | "--version"
+                )
+            {
+                continue;
+            }
+            return Err(format!("{name} option {tok:?} is not allowed"));
+        }
+        let mut chars = tok[1..].chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'e' => return Err(format!("{name} -e inline code is not allowed")),
+                'I' | 'C' | 'r' | 'E' | 'F' | 'W' => {
+                    if chars.peek().is_none() {
+                        idx += 1;
+                    }
+                    break;
+                }
+                '0' | 'i' | 'x' => break,
+                'a' | 'c' | 'd' | 'l' | 'n' | 'p' | 's' | 'S' | 'v' | 'w' | 'h' => {}
+                _ => return Err(format!("{name} option {tok:?} is not allowed")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_node_inline_flag(tok: &str) -> bool {
+    tok == "-e"
+        || tok == "-p"
+        || tok == "--eval"
+        || tok == "--print"
+        || tok.starts_with("--eval=")
+        || tok.starts_with("--print=")
+        || (tok.starts_with('-')
+            && !tok.starts_with("--")
+            && !tok.starts_with("-r")
+            && !tok.starts_with("-C")
+            && tok[1..].chars().any(|c| matches!(c, 'e' | 'p')))
+}
+
+fn check_js_or_other_interpreter_args(name: &str, args: &[String]) -> Result<(), String> {
+    match name {
+        "node" | "nodejs" | "bun" => {
+            let mut idx = 0;
+            let mut saw_ambiguous = false;
+            while idx < args.len() {
+                let tok = &args[idx];
+                idx += 1;
+                if tok == "--" || !tok.starts_with('-') {
+                    break;
+                }
+                if tok == "-" {
+                    return Err(format!("{name} stdin execution is not allowed"));
+                }
+                if is_node_inline_flag(tok) {
+                    return Err(format!("{name} inline eval/print code is not allowed"));
+                }
+                if matches!(
+                    tok.as_str(),
+                    "-r" | "--require"
+                        | "-C"
+                        | "--conditions"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "--env-file"
+                        | "--input-type"
+                        | "--watch-path"
+                        | "--redirect-warnings"
+                        | "--diagnostic-dir"
+                        | "--cpu-prof-dir"
+                        | "--heap-prof-dir"
+                        | "--openssl-config"
+                ) {
+                    idx += 1;
+                    continue;
+                }
+                if tok.starts_with("--") && !tok.contains('=') {
+                    let known_bool = matches!(
+                        tok.as_str(),
+                        "--check"
+                            | "--help"
+                            | "--interactive"
+                            | "--version"
+                            | "--watch"
+                            | "--no-warnings"
+                            | "--enable-source-maps"
+                            | "--v8-options"
+                            | "--completion-bash"
+                            | "--jitless"
+                            | "--frozen-intrinsics"
+                            | "--preserve-symlinks"
+                            | "--pending-deprecation"
+                            | "--throw-deprecation"
+                            | "--abort-on-uncaught-exception"
+                            | "--zero-fill-buffers"
+                    ) || tok.starts_with("--no-")
+                        || tok.starts_with("--trace-")
+                        || tok.starts_with("--allow-");
+                    if !known_bool {
+                        saw_ambiguous = true;
+                    }
+                }
+            }
+            if saw_ambiguous
+                && args
+                    .iter()
+                    .take_while(|t| t.as_str() != "--")
+                    .any(|t| is_node_inline_flag(t))
+            {
+                return Err(format!("{name} inline eval/print code is not allowed"));
+            }
+        }
+        "deno" => {
+            if let Some(sub) = args.iter().find(|t| !t.starts_with('-')) {
+                if matches!(sub.as_str(), "eval" | "repl") {
+                    return Err(format!("deno {sub} is not allowed"));
+                }
+                if sub == "run" && args.iter().any(|t| t == "-") {
+                    return Err("deno stdin execution is not allowed".into());
+                }
+            }
+        }
+        "php" => {
+            for tok in args {
+                if tok == "--" || !tok.starts_with('-') {
+                    break;
+                }
+                if tok == "-r" || (!tok.starts_with("--") && tok[1..].contains('r')) {
+                    return Err("php -r inline code is not allowed".into());
+                }
+            }
+        }
+        "lua" | "luajit" => {
+            for tok in args {
+                if tok == "--" || !tok.starts_with('-') {
+                    break;
+                }
+                if tok == "-e" || (!tok.starts_with("--") && tok[1..].contains('e')) {
+                    return Err(format!("{name} -e inline code is not allowed"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_env_args(args: &[String], worktree: &Path) -> Result<(), String> {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = &args[idx];
+        idx += 1;
+        if tok == "--" {
+            break;
+        }
+        if tok == "-" || is_env_assign(tok) {
+            continue;
+        }
+        if tok == "-S" || tok == "--split-string" || tok.starts_with("--split-string=") {
+            return Err("env -S / --split-string is not allowed".into());
+        }
+        if let Some(dir) = tok.strip_prefix("--chdir=") {
+            check_write_target(dir, worktree, &GlobSet::empty())?;
+            continue;
+        }
+        if tok == "--chdir" || tok == "-C" {
+            let dir = args
+                .get(idx)
+                .ok_or_else(|| format!("env {tok} missing directory"))?;
+            idx += 1;
+            check_write_target(dir, worktree, &GlobSet::empty())?;
+            continue;
+        }
+        if let Some(dir) = tok.strip_prefix("-C") {
+            check_write_target(dir, worktree, &GlobSet::empty())?;
+            continue;
+        }
+        if matches!(tok.as_str(), "-u" | "--unset" | "-a" | "--argv0") {
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") {
+            if tok[1..].contains('S') {
+                return Err("env -S is not allowed".into());
+            }
+            if tok[1..].contains('C') {
+                let dir = args
+                    .get(idx)
+                    .ok_or_else(|| "env -C missing directory".to_string())?;
+                idx += 1;
+                check_write_target(dir, worktree, &GlobSet::empty())?;
+            }
+            continue;
+        }
+        if tok.starts_with("--") {
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn check_segments(
+    segs: &[Segment],
+    worktree: &Path,
+    protected: &GlobSet,
+    depth: u8,
+    allow_shell_c_recursion: bool,
+) -> Result<(), String> {
+    for seg in segs {
+        let toks = &seg.toks;
         let names: Vec<&str> = toks
             .iter()
             .map(|t| t.rsplit('/').next().unwrap_or(t.as_str()))
             .collect();
+
+        if let Some(exec_name) = unwrap_exec_command(toks) {
+            if seg.piped_in && is_interpreter_or_shell(exec_name) {
+                return Err(format!("piping into {exec_name} is not allowed"));
+            }
+            if seg.has_here_input && is_interpreter_or_shell(exec_name) {
+                return Err(format!("here-string/here-doc into {exec_name} is not allowed"));
+            }
+            if seg.has_stdin_redir && is_shell(exec_name) {
+                return Err(format!("input redirection into {exec_name} is not allowed"));
+            }
+        }
 
         for &name in &names {
             if name.eq_ignore_ascii_case("eval")
@@ -510,45 +1506,84 @@ fn check_command_depth(
                 "tee" => {
                     check_tee_targets(&toks[i + 1..], worktree, protected)?;
                 }
-                "sh" | "bash" | "dash" | "zsh" | "ksh" => {
-                    let rest = &toks[i + 1..];
-                    let mut has_c = false;
-                    let mut script: Option<&str> = None;
-                    let mut after_dd = false;
-                    let mut skip_next = false;
-                    for tok in rest {
-                        if skip_next {
-                            skip_next = false;
-                            continue;
-                        }
-                        if !after_dd && tok == "--" {
-                            after_dd = true;
-                            continue;
-                        }
-                        if !after_dd && (tok == "-o" || tok == "+o") {
-                            skip_next = true;
-                            continue;
-                        }
-                        if !after_dd && tok.starts_with('-') {
-                            if tok == "-c" || (!tok.starts_with("--") && tok[1..].contains('c')) {
-                                has_c = true;
-                            }
-                            continue;
-                        }
-                        if has_c {
-                            script = Some(tok.as_str());
-                        }
-                        break;
+                "env" => {
+                    check_env_args(&toks[i + 1..], worktree)?;
+                }
+                n if is_posix_like_shell(n) => {
+                    if allow_shell_c_recursion {
+                        check_shell_invocation(n, &toks[i + 1..], worktree, protected, depth)?;
                     }
-                    if has_c {
-                        let s = script.ok_or_else(|| format!("{name} -c missing script"))?;
-                        check_command_depth(s, worktree, protected, depth + 1)?;
+                }
+                "csh" | "tcsh" | "fish" | "pwsh" => {
+                    if toks[i + 1..].iter().any(|t| {
+                        t == "-c"
+                            || t == "--command"
+                            || t.starts_with("--command=")
+                            || t.eq_ignore_ascii_case("-Command")
+                    }) {
+                        return Err(format!("{name} inline command is not allowed"));
                     }
+                }
+                n if is_python(n) => {
+                    check_python_args(n, &toks[i + 1..])?;
+                }
+                n if is_perl(n) => {
+                    check_perl_args(n, &toks[i + 1..])?;
+                }
+                n if is_ruby(n) => {
+                    check_ruby_args(n, &toks[i + 1..])?;
+                }
+                n if is_node(n) || matches!(n, "deno" | "bun" | "php" | "lua" | "luajit") => {
+                    check_js_or_other_interpreter_args(n, &toks[i + 1..])?;
                 }
                 _ => {}
             }
         }
     }
+    Ok(())
+}
+
+fn check_command(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result<(), String> {
+    check_command_depth(cmd, worktree, protected, 0)
+}
+
+fn check_command_depth(
+    cmd: &str,
+    worktree: &Path,
+    protected: &GlobSet,
+    depth: u8,
+) -> Result<(), String> {
+    if depth > 8 {
+        return Err("shell nesting too deep".into());
+    }
+    if contains_credential(cmd) {
+        return Err("credential paths are denied".into());
+    }
+    let cmd_no_cont = strip_line_continuations(cmd);
+    if contains_credential(&cmd_no_cont) {
+        return Err("credential paths are denied".into());
+    }
+    let flattened: String = cmd_no_cont
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '"' | '\''))
+        .collect();
+    if contains_credential(&flattened) {
+        return Err("credential paths are denied".into());
+    }
+    if has_var_expansion(&cmd_no_cont) {
+        return Err("variable expansion is not allowed".into());
+    }
+    if has_command_substitution(&cmd_no_cont) {
+        return Err("command substitution is not allowed".into());
+    }
+    check_redirections(&cmd_no_cont, worktree, protected)?;
+
+    let quote_segs = quote_aware_segments(&cmd_no_cont);
+    check_segments(&quote_segs, worktree, protected, depth, true)?;
+
+    let stripped_segs = stripped_segments(&flattened, worktree);
+    check_segments(&stripped_segs, worktree, protected, depth, false)?;
+
     Ok(())
 }
 
