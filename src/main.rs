@@ -96,6 +96,7 @@ enum Edge {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Init => run_init(),
         Cmd::Plan { cmd: PlanCmd::Schema } => {
             println!(
                 "{}",
@@ -114,6 +115,9 @@ fn main() -> ExitCode {
         },
         Cmd::Next => run_next(),
         Cmd::Run { parallel, host } => run_scheduler(parallel, host),
+        Cmd::Status => run_status(),
+        Cmd::Report => run_report(),
+        Cmd::Baseline { edge, label, tasks } => run_baseline(edge, &label, tasks),
         Cmd::Approve { task } => run_control(|cwd| relay::scheduler::approve(cwd, &task)),
         Cmd::Skip { task } => run_control(|cwd| relay::scheduler::skip(cwd, &task)),
         Cmd::Quota => run_quota(),
@@ -128,10 +132,109 @@ fn main() -> ExitCode {
             run_statusline(chain.as_deref());
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!("not implemented");
-            ExitCode::from(1)
+        Cmd::Host {
+            cmd: HostCmd::Install { host },
+        } => run_host_install(host),
+    }
+}
+
+fn current_dir() -> Result<std::path::PathBuf, ExitCode> {
+    std::env::current_dir().map_err(|e| {
+        eprintln!("{e}");
+        ExitCode::from(2)
+    })
+}
+
+fn to_host(host: HostArg) -> relay::scheduler::Host {
+    match host {
+        HostArg::Claude => relay::scheduler::Host::Claude,
+        HostArg::Agy => relay::scheduler::Host::Agy,
+    }
+}
+
+fn run_init() -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    match relay::host::init(&cwd) {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
         }
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_status() -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    let paths = match relay::state::paths(&cwd) {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let cfg = match relay::config::load(&paths.repo) {
+        Ok(c) => c,
+        Err(e) => return usage_err(&e),
+    };
+    let view = relay::quota::read_all(&cfg, &paths);
+    print!("{}", relay::report::status(&paths, &view));
+    ExitCode::SUCCESS
+}
+
+fn run_report() -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    let paths = match relay::state::paths(&cwd) {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    print!("{}", relay::report::report(&paths));
+    ExitCode::SUCCESS
+}
+
+fn run_baseline(edge: Edge, label: &str, tasks: Option<u32>) -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    let paths = match relay::state::paths(&cwd) {
+        Ok(p) => p,
+        Err(e) => return usage_err(&e),
+    };
+    let cfg = match relay::config::load(&paths.repo) {
+        Ok(c) => c,
+        Err(e) => return usage_err(&e),
+    };
+    let view = relay::quota::read_all(&cfg, &paths);
+    let begin = matches!(edge, Edge::Begin);
+    match relay::report::baseline(&paths, label, begin, tasks, &view) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_host_install(host: HostArg) -> ExitCode {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(home) = home else {
+        eprintln!("cannot determine home directory");
+        return ExitCode::from(2);
+    };
+    match relay::host::install(to_host(host), &home) {
+        Ok(paths) => {
+            for p in paths {
+                println!("{}", p.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => usage_err(&e),
     }
 }
 
