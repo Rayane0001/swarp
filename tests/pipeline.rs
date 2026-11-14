@@ -1,0 +1,226 @@
+mod common;
+use common::*;
+use relay::config::{Config, ModelCfg, Provider};
+use relay::pipeline::{self, Ctx, Step, TaskResult};
+use relay::plan::{self, Kind, Plan, Status, Task};
+use std::sync::Mutex;
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    log: std::path::PathBuf,
+    ctx: Ctx,
+}
+
+fn model(id: &str, m: &str, family: &str, pool: &str) -> ModelCfg {
+    ModelCfg { id: id.into(), provider: Provider::Fake, model: m.into(), tier: 2, family: family.into(), pool: pool.into() }
+}
+
+fn env_with(flags: &str, models: Vec<ModelCfg>, edit: impl FnOnce(&mut Config, &mut Task)) -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = repo(tmp.path());
+    let paths = relay::state::paths(&r).unwrap();
+    let log = tmp.path().join("calls.log");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_pipeline.sh");
+    let mut cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    cfg.models = models;
+    cfg.fake_command = Some(format!("FAKE_LOG='{}' {flags} sh '{}'", log.display(), script.display()));
+    let mut t: Task = serde_json::from_value(task_json("T1", &[])).unwrap();
+    t.verify = vec!["sh tests/t.sh".into()];
+    edit(&mut cfg, &mut t);
+    let p = Plan { slug: "demo".into(), tasks: vec![t] };
+    plan::save(&paths, &p).unwrap();
+    let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
+    Env { _tmp: tmp, log, ctx }
+}
+
+fn env(flags: &str) -> Env {
+    env_with(flags, vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")], |_, _| {})
+}
+
+impl Env {
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(|l| l.split(' ').next().unwrap().to_string()).collect()
+    }
+    fn prompt(&self, role: &str, n: usize) -> String {
+        std::fs::read_to_string(format!("{}.{role}.{n}", self.log.display())).unwrap()
+    }
+    fn task(&self) -> Task {
+        self.ctx.plan.lock().unwrap().tasks[0].clone()
+    }
+    fn integration(&self) -> std::path::PathBuf {
+        self.ctx.paths.wt_root.join("_integration")
+    }
+    fn run(&self) -> TaskResult {
+        pipeline::run_task(&self.ctx, "T1").unwrap()
+    }
+}
+
+#[test]
+fn next_step_table() {
+    let cfg: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    let base: Task = serde_json::from_value(task_json("T1", &[])).unwrap();
+    let with = |f: &dyn Fn(&mut Task)| {
+        let mut t = base.clone();
+        f(&mut t);
+        pipeline::next_step(&t, &cfg)
+    };
+    assert_eq!(with(&|_| {}), Step::WriteTests);
+    assert_eq!(with(&|t| t.kind = Kind::Mechanical), Step::Implement);
+    assert_eq!(with(&|t| t.rt.status = Status::Tests), Step::WriteTests);
+    assert_eq!(with(&|t| t.rt.status = Status::Impl), Step::Implement);
+    assert_eq!(with(&|t| t.rt.status = Status::Gates), Step::RunGates);
+    assert_eq!(with(&|t| t.rt.status = Status::Review), Step::Review);
+    assert_eq!(with(&|t| t.rt.status = Status::NeedsApproval), Step::AwaitApproval);
+    assert_eq!(with(&|t| { t.rt.status = Status::NeedsApproval; t.rt.approved = true; }), Step::Merge);
+    assert_eq!(with(&|t| t.rt.status = Status::Merged), Step::Done);
+    assert_eq!(with(&|t| t.rt.status = Status::Skipped), Step::Done);
+    assert!(matches!(with(&|t| t.rt.status = Status::Blocked), Step::Block(_)));
+    assert_eq!(with(&|t| { t.rt.status = Status::Impl; t.rt.attempts = 4; }), Step::Arbitrate);
+    assert_eq!(with(&|t| { t.rt.status = Status::Tests; t.rt.attempts = 4; }), Step::Arbitrate);
+    assert_eq!(with(&|t| { t.rt.status = Status::Impl; t.rt.attempts = 3; }), Step::Implement);
+    assert_eq!(with(&|t| { t.rt.status = Status::Impl; t.rt.attempts = 5; t.rt.arbiter_used = true; }), Step::Implement);
+    assert!(matches!(with(&|t| { t.rt.status = Status::Impl; t.rt.attempts = 6; t.rt.arbiter_used = true; }), Step::Block(_)));
+    assert_eq!(with(&|t| { t.rt.status = Status::Impl; t.rt.disputes = 2; }), Step::Arbitrate);
+    assert!(matches!(with(&|t| { t.rt.status = Status::Impl; t.rt.disputes = 2; t.rt.arbiter_used = true; }), Step::Block(_)));
+}
+
+#[test]
+fn happy_path_merges() {
+    let e = env("");
+    let main_head = git(&e.ctx.paths.repo, &["rev-parse", "main"]);
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "implementer", "reviewer"]);
+    let i = e.integration();
+    assert_eq!(git(&i, &["branch", "--show-current"]), "relay/demo");
+    assert!(i.join("done.txt").exists());
+    assert_eq!(std::fs::read_to_string(i.join("tests/t.sh")).unwrap(), "test -f done.txt\n");
+    let log = git(&i, &["log", "--format=%s"]);
+    assert!(log.contains("relay: T1 tests") && log.contains("relay: T1 impl"), "{log}");
+    assert_eq!(git(&e.ctx.paths.repo, &["rev-parse", "main"]), main_head);
+    assert!(!e.ctx.paths.repo.join("done.txt").exists());
+    assert!(!e.ctx.paths.wt_root.join("T1").exists());
+    let t = e.task();
+    assert_eq!(t.rt.status, Status::Merged);
+    assert_eq!(t.rt.test_family.as_deref(), Some("f"));
+    assert_eq!(t.rt.impl_family.as_deref(), Some("g"));
+    assert_eq!(plan::load(&e.ctx.paths).unwrap().tasks[0].rt.status, Status::Merged);
+    assert!(std::fs::read_to_string(e.ctx.paths.dir.join("journal.md")).unwrap().lines().count() >= 4);
+    let reviewer = e.prompt("reviewer", 1);
+    assert!(reviewer.contains("Diff: ") && reviewer.contains("review-1.diff"), "{reviewer}");
+    assert!(!reviewer.contains("+ok"), "the reviewer gets the diff path, not the diff");
+}
+
+#[test]
+fn mechanical_skips_tests() {
+    let e = env_with("", vec![model("a", "m1", "f", "p1")], |c, t| {
+        t.kind = Kind::Mechanical;
+        t.tests.clear();
+        t.verify = vec!["test -f done.txt".into()];
+        c.gates = vec!["true".into()];
+    });
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["implementer", "reviewer"]);
+}
+
+#[test]
+fn implementer_edits_test_reverted() {
+    let e = env("FAKE_EDIT_TEST=1");
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "implementer", "implementer", "reviewer"]);
+    assert!(e.prompt("implementer", 2).contains("edited protected paths: tests/t.sh"));
+    assert_eq!(std::fs::read_to_string(e.integration().join("tests/t.sh")).unwrap(), "test -f done.txt\n");
+}
+
+#[test]
+fn tests_pass_early_rejected() {
+    let e = env("FAKE_EARLY=1");
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "test_author", "implementer", "reviewer"]);
+    assert!(e.prompt("test_author", 2).contains("tests pass before implementation"));
+}
+
+#[test]
+fn gate_failure_feeds_back_excerpt() {
+    let e = env_with("", vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")], |c, _| {
+        c.gates = vec!["test -f gate_ok || (echo GATE-FAILED; touch gate_ok; exit 1)".into()];
+    });
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "implementer", "implementer", "reviewer"]);
+    assert!(e.prompt("implementer", 2).contains("GATE-FAILED"));
+    assert_eq!(e.task().rt.attempts, 1);
+}
+
+#[test]
+fn dispute_goes_back_to_tests() {
+    let e = env("FAKE_DISPUTE=1");
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "implementer", "test_author", "implementer", "reviewer"]);
+    assert!(e.prompt("test_author", 2).contains("t.sh is wrong"));
+    assert_eq!(e.task().rt.disputes, 1);
+}
+
+#[test]
+fn high_review_one_fix_round() {
+    let e = env("FAKE_REVIEW_HIGH=1");
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["test_author", "implementer", "reviewer", "implementer", "reviewer"]);
+    assert!(e.prompt("implementer", 2).contains("- done.txt: wrong content"));
+    assert_eq!(e.task().rt.review_rounds, 1);
+}
+
+#[test]
+fn dependency_needs_approval() {
+    let e = env("FAKE_DEP=1");
+    assert_eq!(e.run(), TaskResult::NeedsApproval);
+    assert_eq!(e.task().rt.status, Status::NeedsApproval);
+    let esc = std::fs::read_to_string(e.ctx.paths.dir.join("escalations/T1.md")).unwrap();
+    assert!(esc.contains("package.json"), "{esc}");
+    assert!(!e.integration().join("package.json").exists());
+    e.ctx.plan.lock().unwrap().tasks[0].rt.approved = true;
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls().iter().filter(|c| *c == "reviewer").count(), 1);
+    assert!(e.integration().join("package.json").exists());
+}
+
+#[test]
+fn max_attempts_calls_arbiter() {
+    let e = env_with("FAKE_NEVER=1", vec![model("a", "m1", "f", "p1"), model("b", "m2", "g", "p2")], |c, _| {
+        c.max_attempts = 2;
+    });
+    assert_eq!(e.run(), TaskResult::Blocked);
+    let calls = e.calls();
+    assert_eq!(calls.iter().filter(|c| *c == "arbiter").count(), 1);
+    assert_eq!(calls.iter().filter(|c| *c == "implementer").count(), 4);
+    assert!(e.prompt("implementer", 3).contains("try harder"));
+    let t = e.task();
+    assert_eq!(t.rt.status, Status::Blocked);
+    assert!(t.rt.arbiter_used);
+    assert!(e.ctx.paths.dir.join("escalations/T1.md").exists());
+}
+
+#[test]
+fn limit_hit_pauses_and_reroutes() {
+    let e = env_with(
+        "FAKE_LIMIT_MODEL=m1",
+        vec![model("a", "m1", "f", "p1"), model("b", "m2", "f", "p2"), model("c", "m3", "g", "p3")],
+        |_, _| {},
+    );
+    assert_eq!(e.run(), TaskResult::Merged);
+    let pauses: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(e.ctx.paths.dir.join("pauses.json")).unwrap()).unwrap();
+    assert!(pauses["p1"].as_i64().unwrap() > relay::state::now());
+    let log = std::fs::read_to_string(&e.log).unwrap();
+    assert_eq!(log.lines().filter(|l| l.ends_with(" m1")).count(), 1, "{log}");
+    assert_eq!(e.task().rt.attempts, 0);
+    let ledger = std::fs::read_to_string(e.ctx.paths.dir.join("ledger.jsonl")).unwrap();
+    assert!(ledger.contains("\"limit_hit\":true"));
+}
+
+#[test]
+fn no_model_waits() {
+    let e = env_with("", vec![model("h", "m1", "f", "claude")], |_, _| {});
+    relay::quota::pause(&e.ctx.paths, "claude", relay::state::now() + 600).unwrap();
+    assert_eq!(e.run(), TaskResult::Waiting);
+    assert_eq!(e.task().rt.status, Status::Todo);
+    assert!(e.calls().is_empty());
+}

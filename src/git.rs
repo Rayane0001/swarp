@@ -245,3 +245,28 @@ pub fn remove_worktree(p: &Paths, task: &str) -> Result<()> {
 pub fn task_branch(slug: &str, task: &str) -> String {
     format!("relay-task/{slug}/{task}")
 }
+
+/// Returns the current `HEAD` commit SHA in `dir`.
+pub fn head(dir: &Path) -> Result<String> {
+    let out = git_ok(dir, ["rev-parse", "HEAD"])?;
+    Ok(out.trim().to_string())
+}
+
+/// Resets `dir` to `rev` and removes untracked non-ignored files.
+pub fn reset_hard(dir: &Path, rev: &str) -> Result<()> {
+    git_ok(dir, ["reset", "--hard", "-q", rev])?;
+    git_ok(dir, ["clean", "-fdq"])?;
+    Ok(())
+}
+
+/// Lists paths changed between `from` and `to` commits in `dir`.
+pub fn diff_names(dir: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let range = format!("{from}..{to}");
+    let out = git_raw(dir, ["diff", "--name-only", "-z", &range])?;
+    if !out.status.success() {
+        bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut files = BTreeSet::new();
+    collect_z_paths(&out.stdout, &mut files);
+    Ok(files.into_iter().collect())
+}

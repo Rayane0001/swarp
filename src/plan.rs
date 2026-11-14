@@ -204,10 +204,11 @@ pub fn ready(p: &Plan) -> Vec<&Task> {
     p.tasks
         .iter()
         .filter(|t| {
-            matches!(
+            (matches!(
                 t.rt.status,
                 Status::Todo | Status::Tests | Status::Impl | Status::Gates | Status::Review
-            ) && t.depends_on.iter().all(|d| merged.contains(d.as_str()))
+            ) || (t.rt.status == Status::NeedsApproval && t.rt.approved))
+                && t.depends_on.iter().all(|d| merged.contains(d.as_str()))
         })
         .collect()
 }

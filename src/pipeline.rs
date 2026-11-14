@@ -1,0 +1,849 @@
+//! Per-task pipeline state machine: tests, implementation, gates, review, arbitration, and merge.
+
+use crate::config::Config;
+use crate::gates;
+use crate::git::{self, Merge};
+use crate::plan::{self, Kind, Plan, Status, Task};
+use crate::prompts;
+use crate::provider::Effort;
+use crate::quota::{self, QuotaView};
+use crate::router::{self, Request, Role};
+use crate::state::{self, Paths};
+use anyhow::{Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    WriteTests,
+    Implement,
+    RunGates,
+    Review,
+    Arbitrate,
+    AwaitApproval,
+    Merge,
+    Done,
+    Block(String),
+}
+
+impl Step {
+    /// Returns the snake_case step name used by `relay next`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Step::WriteTests => "write_tests",
+            Step::Implement => "implement",
+            Step::RunGates => "run_gates",
+            Step::Review => "review",
+            Step::Arbitrate => "arbitrate",
+            Step::AwaitApproval => "await_approval",
+            Step::Merge => "merge",
+            Step::Done => "done",
+            Step::Block(_) => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskResult {
+    Merged,
+    Blocked,
+    NeedsApproval,
+    Waiting,
+}
+
+pub struct Ctx {
+    pub cfg: Config,
+    pub paths: Paths,
+    pub host_pool: String,
+    pub plan: Mutex<Plan>,
+    pub merge_lock: Mutex<()>,
+}
+
+/// Pure transition function: decides the next step for `t` from its runtime state.
+pub fn next_step(t: &Task, cfg: &Config) -> Step {
+    match t.rt.status {
+        Status::Merged | Status::Skipped => return Step::Done,
+        Status::Blocked => {
+            return Step::Block(
+                t.rt.feedback
+                    .clone()
+                    .unwrap_or_else(|| "blocked".to_string()),
+            );
+        }
+        Status::NeedsApproval => {
+            return if t.rt.approved {
+                Step::Merge
+            } else {
+                Step::AwaitApproval
+            };
+        }
+        Status::Todo | Status::Tests | Status::Impl | Status::Gates | Status::Review => {}
+    }
+
+    let max_attempts = if t.rt.arbiter_used {
+        cfg.max_attempts.saturating_add(2)
+    } else {
+        cfg.max_attempts
+    };
+    if t.rt.attempts >= max_attempts {
+        if t.rt.arbiter_used {
+            return Step::Block(format!("max attempts ({max_attempts}) reached"));
+        }
+        return Step::Arbitrate;
+    }
+    if t.rt.disputes >= 2 {
+        if t.rt.arbiter_used {
+            return Step::Block("repeated test dispute after arbiter".to_string());
+        }
+        return Step::Arbitrate;
+    }
+    if t.rt.status == Status::Review && t.rt.review_rounds >= 2 {
+        if t.rt.arbiter_used {
+            return Step::Block("review changes requested after arbiter".to_string());
+        }
+        return Step::Arbitrate;
+    }
+
+    match t.rt.status {
+        Status::Todo => match t.kind {
+            Kind::Code => Step::WriteTests,
+            Kind::Mechanical => Step::Implement,
+        },
+        Status::Tests => Step::WriteTests,
+        Status::Impl => Step::Implement,
+        Status::Gates => Step::RunGates,
+        Status::Review => Step::Review,
+        Status::Merged | Status::Skipped | Status::Blocked | Status::NeedsApproval => {
+            unreachable!()
+        }
+    }
+}
+
+fn effort_for(role: Role, task: &Task) -> Effort {
+    match (task.kind, role) {
+        (Kind::Mechanical, Role::TestAuthor | Role::Implementer) => Effort::Medium,
+        _ => Effort::High,
+    }
+}
+
+fn compile_globs<'a>(
+    patterns: impl IntoIterator<Item = &'a str>,
+    match_basename: bool,
+) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let trimmed = pat.trim_end_matches('/');
+        if pat.ends_with('/') && !trimmed.is_empty() {
+            builder.add(
+                GlobBuilder::new(&format!("{trimmed}/**"))
+                    .literal_separator(true)
+                    .build()
+                    .with_context(|| format!("invalid glob {pat:?}"))?,
+            );
+        } else {
+            builder.add(
+                GlobBuilder::new(pat)
+                    .literal_separator(true)
+                    .build()
+                    .with_context(|| format!("invalid glob {pat:?}"))?,
+            );
+            if match_basename && !pat.contains('/') {
+                builder.add(
+                    GlobBuilder::new(&format!("**/{pat}"))
+                        .literal_separator(true)
+                        .build()
+                        .with_context(|| format!("invalid glob {pat:?}"))?,
+                );
+            }
+        }
+    }
+    builder.build().context("failed to build globset")
+}
+
+fn snapshot_task(ctx: &Ctx, task_id: &str) -> Result<(String, Task)> {
+    let plan = ctx.plan.lock().unwrap();
+    let task = plan
+        .tasks
+        .iter()
+        .find(|t| t.id == task_id)
+        .with_context(|| format!("unknown task {task_id}"))?
+        .clone();
+    Ok((plan.slug.clone(), task))
+}
+
+fn update_task(
+    ctx: &Ctx,
+    task_id: &str,
+    stage: &str,
+    result: &str,
+    edit: impl FnOnce(&mut Task),
+) -> Result<()> {
+    {
+        let mut plan = ctx.plan.lock().unwrap();
+        let task = plan
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .with_context(|| format!("unknown task {task_id}"))?;
+        edit(task);
+        plan::save(&ctx.paths, &plan)?;
+    }
+    state::journal(&ctx.paths, task_id, stage, result)?;
+    Ok(())
+}
+
+fn pause_until_for(q: &QuotaView, pool: &str, now: i64, hit_count: u32) -> i64 {
+    if let Some(pq) = q.get(pool) {
+        let low_reset = pq
+            .windows
+            .iter()
+            .filter(|w| w.left.is_some_and(|l| l <= 0.01))
+            .filter_map(|w| w.resets_at.filter(|&r| r > now))
+            .min();
+        if let Some(ts) = low_reset {
+            return ts;
+        }
+        let any_reset = pq
+            .windows
+            .iter()
+            .filter_map(|w| w.resets_at.filter(|&r| r > now))
+            .min();
+        if let Some(ts) = any_reset {
+            return ts;
+        }
+    }
+    now + 900 * (1_i64 << hit_count.min(6))
+}
+
+struct CallResult {
+    model_idx: usize,
+    outcome: crate::worker::Outcome,
+}
+
+/// Routes a worker call with live quota and immediately pauses + reroutes on `limit_hit`.
+fn call_with_reroute(
+    ctx: &Ctx,
+    wt: &Path,
+    task: &Task,
+    role: Role,
+    extra: Option<&str>,
+    limit_hits: &mut HashMap<String, u32>,
+) -> Result<Option<CallResult>> {
+    let prompt = prompts::prompt(role, task, extra);
+    let tier = router::tier_for(role, task);
+    let effort = effort_for(role, task);
+    let avoid_family = match role {
+        Role::TestAuthor | Role::Reviewer => task.rt.impl_family.as_deref(),
+        Role::Implementer => task.rt.test_family.as_deref(),
+        Role::Arbiter => None,
+    };
+
+    loop {
+        let now = state::now();
+        let q = quota::read_all(&ctx.cfg, &ctx.paths);
+        let req = Request {
+            tier,
+            avoid_family,
+            host_pool: &ctx.host_pool,
+            now,
+        };
+        let Some(pick) = router::pick(&ctx.cfg, &q, &req) else {
+            return Ok(None);
+        };
+        let model_cfg = &ctx.cfg.models[pick.model];
+        let resume = if role == Role::Implementer {
+            task.rt
+                .last_call
+                .as_ref()
+                .and_then(|(mid, sid)| (mid == &model_cfg.id).then_some(sid.as_str()))
+        } else {
+            None
+        };
+
+        let outcome = crate::worker::call(
+            &ctx.cfg,
+            &ctx.paths,
+            wt,
+            task,
+            role,
+            pick.model,
+            effort,
+            &prompt,
+            resume,
+            pick.degraded,
+        );
+        if outcome.limit_hit {
+            let count = limit_hits.entry(model_cfg.pool.clone()).or_insert(0);
+            let until = pause_until_for(&q, &model_cfg.pool, state::now(), *count);
+            *count += 1;
+            quota::pause(&ctx.paths, &model_cfg.pool, until)?;
+            continue;
+        }
+        return Ok(Some(CallResult {
+            model_idx: pick.model,
+            outcome,
+        }));
+    }
+}
+
+fn write_escalation(
+    paths: &Paths,
+    task: &Task,
+    reason: &str,
+    changed: &[String],
+    summary: Option<&str>,
+) -> Result<()> {
+    let esc_dir = paths.dir.join("escalations");
+    std::fs::create_dir_all(&esc_dir)
+        .with_context(|| format!("cannot create {}", esc_dir.display()))?;
+    let mut body = format!("# Task {}: {}\n\nReason: {reason}\n", task.id, task.title);
+    if let Some(s) = summary
+        && !s.trim().is_empty()
+    {
+        body.push_str(&format!("\nSummary:\n{s}\n"));
+    }
+    body.push_str("\nChanged paths:\n");
+    if changed.is_empty() {
+        body.push_str("- (none)\n");
+    } else {
+        for p in changed {
+            body.push_str(&format!("- {p}\n"));
+        }
+    }
+    let path = esc_dir.join(format!("{}.md", task.id));
+    std::fs::write(&path, body).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn tests_exist(wt: &Path, task: &Task, changed: &[String]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for pat in &task.tests {
+        if wt.join(pat).exists() {
+            continue;
+        }
+        if let Ok(matcher) = compile_globs([pat.as_str()], false)
+            && changed.iter().any(|c| matcher.is_match(c) && wt.join(c).exists())
+        {
+            continue;
+        }
+        missing.push(pat.clone());
+    }
+    missing
+}
+
+fn fail_tests(ctx: &Ctx, task_id: &str, reason: String) -> Result<()> {
+    let j = format!("fail: {reason}");
+    update_task(ctx, task_id, "tests", &j, |t| {
+        t.rt.status = Status::Tests;
+        t.rt.attempts += 1;
+        t.rt.feedback = Some(reason);
+    })
+}
+
+fn step_write_tests(
+    ctx: &Ctx,
+    wt: &Path,
+    task: &Task,
+    limit_hits: &mut HashMap<String, u32>,
+) -> Result<bool> {
+    let call_base = git::head(wt)?;
+    let Some(call_res) = call_with_reroute(
+        ctx,
+        wt,
+        task,
+        Role::TestAuthor,
+        task.rt.feedback.as_deref(),
+        limit_hits,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    let family = ctx.cfg.models[call_res.model_idx].family.clone();
+    let test_globs = compile_globs(
+        ctx.cfg
+            .test_globs
+            .iter()
+            .chain(task.tests.iter())
+            .map(String::as_str),
+        false,
+    )?;
+    let outside: Vec<String> = git::changed(wt, &call_base)?
+        .into_iter()
+        .filter(|p| !test_globs.is_match(p))
+        .collect();
+    if !outside.is_empty() {
+        git::revert(wt, &call_base, &outside)?;
+    }
+
+    if let Some(reason) = call_res.outcome.failed {
+        fail_tests(ctx, &task.id, reason)?;
+        return Ok(true);
+    }
+
+    let output = call_res.outcome.output.unwrap_or(serde_json::Value::Null);
+    if output.get("status").and_then(|v| v.as_str()) == Some("blocked") {
+        let summary = output
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("test author blocked")
+            .to_string();
+        fail_tests(ctx, &task.id, summary)?;
+        return Ok(true);
+    }
+
+    let changed_after = git::changed(wt, &call_base)?;
+    let missing = tests_exist(wt, task, &changed_after);
+    if !missing.is_empty() {
+        fail_tests(ctx, &task.id, format!("missing test paths: {}", missing.join(", ")))?;
+        return Ok(true);
+    }
+
+    let red = gates::run(wt, &task.verify, ctx.cfg.gate_timeout_s);
+    if red.ok {
+        fail_tests(ctx, &task.id, "tests pass before implementation".to_string())?;
+        return Ok(true);
+    }
+
+    git::commit_all(wt, &format!("relay: {} tests", task.id))?;
+    update_task(ctx, &task.id, "tests", "ok", |t| {
+        t.rt.status = Status::Impl;
+        t.rt.test_family = Some(family);
+        t.rt.feedback = None;
+    })?;
+    Ok(true)
+}
+
+fn step_implement(
+    ctx: &Ctx,
+    wt: &Path,
+    task: &Task,
+    limit_hits: &mut HashMap<String, u32>,
+) -> Result<bool> {
+    let call_base = git::head(wt)?;
+    let Some(call_res) = call_with_reroute(
+        ctx,
+        wt,
+        task,
+        Role::Implementer,
+        task.rt.feedback.as_deref(),
+        limit_hits,
+    )?
+    else {
+        return Ok(false);
+    };
+
+    let model_cfg = &ctx.cfg.models[call_res.model_idx];
+    let model_id = model_cfg.id.clone();
+    let family = model_cfg.family.clone();
+    let session = call_res.outcome.session;
+
+    let record_call = |t: &mut Task| {
+        t.rt.impl_family = Some(family);
+        if let Some(sid) = session {
+            t.rt.last_call = Some((model_id, sid));
+        }
+    };
+
+    let protected = compile_globs(
+        ctx.cfg
+            .protected_globs
+            .iter()
+            .chain(task.tests.iter())
+            .chain(ctx.cfg.test_globs.iter())
+            .map(String::as_str),
+        false,
+    )?;
+    let reverted: Vec<String> = git::changed(wt, &call_base)?
+        .into_iter()
+        .filter(|p| protected.is_match(p))
+        .collect();
+    if !reverted.is_empty() {
+        git::revert(wt, &call_base, &reverted)?;
+        let reason = format!("edited protected paths: {}", reverted.join(", "));
+        update_task(ctx, &task.id, "impl", &format!("fail: {reason}"), |t| {
+            record_call(t);
+            t.rt.status = Status::Impl;
+            t.rt.attempts += 1;
+            t.rt.feedback = Some(reason);
+        })?;
+        return Ok(true);
+    }
+
+    if let Some(reason) = call_res.outcome.failed {
+        update_task(ctx, &task.id, "impl", &format!("fail: {reason}"), |t| {
+            record_call(t);
+            t.rt.status = Status::Impl;
+            t.rt.attempts += 1;
+            t.rt.feedback = Some(reason);
+        })?;
+        return Ok(true);
+    }
+
+    let output = call_res.outcome.output.unwrap_or(serde_json::Value::Null);
+    let status_str = output.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let summary = output
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    match status_str {
+        "test_disputed" => {
+            let new_disputes = task.rt.disputes + 1;
+            update_task(ctx, &task.id, "impl", "test_disputed", |t| {
+                record_call(t);
+                t.rt.disputes = new_disputes;
+                t.rt.feedback = Some(summary);
+                t.rt.status = if new_disputes == 1 {
+                    Status::Tests
+                } else {
+                    Status::Impl
+                };
+            })?;
+        }
+        "blocked" => {
+            update_task(ctx, &task.id, "impl", &format!("fail: {summary}"), |t| {
+                record_call(t);
+                t.rt.status = Status::Impl;
+                t.rt.attempts += 1;
+                t.rt.feedback = Some(summary);
+            })?;
+        }
+        _ => {
+            git::commit_all(wt, &format!("relay: {} impl", task.id))?;
+            update_task(ctx, &task.id, "impl", "ok", |t| {
+                record_call(t);
+                t.rt.status = Status::Gates;
+                t.rt.feedback = None;
+            })?;
+        }
+    }
+    Ok(true)
+}
+
+fn step_run_gates(ctx: &Ctx, wt: &Path, task: &Task) -> Result<()> {
+    let mut cmds = task.verify.clone();
+    cmds.extend(ctx.cfg.gates.iter().cloned());
+    let res = gates::run(wt, &cmds, ctx.cfg.gate_timeout_s);
+    if res.ok {
+        update_task(ctx, &task.id, "gates", "ok", |t| {
+            t.rt.status = Status::Review;
+            t.rt.feedback = None;
+        })
+    } else {
+        update_task(ctx, &task.id, "gates", "fail", |t| {
+            t.rt.status = Status::Impl;
+            t.rt.attempts += 1;
+            t.rt.feedback = Some(res.excerpt);
+        })
+    }
+}
+
+fn step_review(
+    ctx: &Ctx,
+    wt: &Path,
+    base_sha: &str,
+    task: &Task,
+    limit_hits: &mut HashMap<String, u32>,
+) -> Result<Option<TaskResult>> {
+    let runs_dir = ctx.paths.dir.join("runs").join(&task.id);
+    std::fs::create_dir_all(&runs_dir)
+        .with_context(|| format!("cannot create {}", runs_dir.display()))?;
+    let round = task.rt.review_rounds + 1;
+    let diff_path = runs_dir.join(format!("review-{round}.diff"));
+    let diff_text = git::diff(wt, base_sha)?;
+    std::fs::write(&diff_path, &diff_text)
+        .with_context(|| format!("cannot write {}", diff_path.display()))?;
+    let diff_arg = diff_path.to_string_lossy().into_owned();
+
+    let Some(call_res) = call_with_reroute(
+        ctx,
+        wt,
+        task,
+        Role::Reviewer,
+        Some(&diff_arg),
+        limit_hits,
+    )?
+    else {
+        return Ok(Some(TaskResult::Waiting));
+    };
+
+    if let Some(reason) = call_res.outcome.failed {
+        update_task(ctx, &task.id, "review", &format!("fail: {reason}"), |t| {
+            t.rt.attempts += 1;
+            t.rt.feedback = Some(reason);
+        })?;
+        return Ok(None);
+    }
+
+    let output = call_res.outcome.output.unwrap_or(serde_json::Value::Null);
+    let verdict = output.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+    let summary = output
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let high_issues: Vec<String> = output
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|i| i.get("severity").and_then(|v| v.as_str()) == Some("high"))
+        .map(|i| {
+            let file = i.get("file").and_then(|v| v.as_str()).unwrap_or("?");
+            let note = i.get("note").and_then(|v| v.as_str()).unwrap_or("");
+            format!("- {file}: {note}")
+        })
+        .collect();
+
+    if verdict == "changes" && !high_issues.is_empty() {
+        let feedback = high_issues.join("\n");
+        if task.rt.review_rounds == 0 {
+            update_task(ctx, &task.id, "review", "changes", |t| {
+                t.rt.status = Status::Impl;
+                t.rt.review_rounds = 1;
+                t.rt.feedback = Some(feedback);
+            })?;
+        } else {
+            update_task(ctx, &task.id, "review", "changes -> arbitrate", |t| {
+                t.rt.review_rounds = 2;
+                t.rt.feedback = Some(feedback);
+            })?;
+        }
+        return Ok(None);
+    }
+
+    let changed = git::changed(wt, base_sha)?;
+    let dep_globs = compile_globs(
+        ctx.cfg.dependency_files.iter().map(String::as_str),
+        true,
+    )?;
+    let dep_matches: Vec<String> = changed
+        .iter()
+        .filter(|p| dep_globs.is_match(p))
+        .cloned()
+        .collect();
+    if !dep_matches.is_empty() {
+        let reason = format!("dependency files changed: {}", dep_matches.join(", "));
+        write_escalation(&ctx.paths, task, &reason, &changed, Some(&summary))?;
+        update_task(ctx, &task.id, "review", "needs_approval", |t| {
+            t.rt.status = Status::NeedsApproval;
+            t.rt.approved = false;
+            t.rt.feedback = Some(reason);
+        })?;
+        return Ok(Some(TaskResult::NeedsApproval));
+    }
+
+    update_task(ctx, &task.id, "review", "ok", |t| {
+        t.rt.status = Status::NeedsApproval;
+        t.rt.approved = true;
+        t.rt.feedback = None;
+    })?;
+    Ok(None)
+}
+
+fn step_arbitrate(
+    ctx: &Ctx,
+    wt: &Path,
+    base_sha: &str,
+    task: &Task,
+    limit_hits: &mut HashMap<String, u32>,
+) -> Result<Option<TaskResult>> {
+    let Some(call_res) = call_with_reroute(
+        ctx,
+        wt,
+        task,
+        Role::Arbiter,
+        task.rt.feedback.as_deref(),
+        limit_hits,
+    )?
+    else {
+        return Ok(Some(TaskResult::Waiting));
+    };
+
+    if let Some(reason) = call_res.outcome.failed {
+        let changed = git::changed(wt, base_sha)?;
+        write_escalation(&ctx.paths, task, &reason, &changed, None)?;
+        update_task(ctx, &task.id, "arbitrate", &format!("fail: {reason}"), |t| {
+            t.rt.arbiter_used = true;
+            t.rt.status = Status::Blocked;
+            t.rt.feedback = Some(reason);
+        })?;
+        return Ok(Some(TaskResult::Blocked));
+    }
+
+    let output = call_res.outcome.output.unwrap_or(serde_json::Value::Null);
+    let action = output
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("block");
+    let guidance = output
+        .get("guidance")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if matches!(action, "retry" | "tests") {
+        let next_status = if action == "retry" {
+            Status::Impl
+        } else {
+            Status::Tests
+        };
+        update_task(ctx, &task.id, "arbitrate", action, |t| {
+            t.rt.arbiter_used = true;
+            t.rt.disputes = 0;
+            if t.rt.review_rounds >= 2 {
+                t.rt.review_rounds = 1;
+            }
+            t.rt.status = next_status;
+            t.rt.feedback = Some(guidance);
+        })?;
+        return Ok(None);
+    }
+
+    let changed = git::changed(wt, base_sha)?;
+    write_escalation(&ctx.paths, task, &guidance, &changed, None)?;
+    update_task(ctx, &task.id, "arbitrate", "block", |t| {
+        t.rt.arbiter_used = true;
+        t.rt.disputes = 0;
+        t.rt.status = Status::Blocked;
+        t.rt.feedback = Some(guidance);
+    })?;
+    Ok(Some(TaskResult::Blocked))
+}
+
+fn step_merge(
+    ctx: &Ctx,
+    integration: &Path,
+    wt: &Path,
+    base_sha: &mut String,
+    slug: &str,
+    task: &Task,
+) -> Result<Option<TaskResult>> {
+    let branch = git::task_branch(slug, &task.id);
+    let merge_msg = format!("relay: {} {}", task.id, task.title);
+    let int_branch = format!("relay/{slug}");
+
+    enum MergeOutcome {
+        Done,
+        Conflict { new_base: String, paths: Vec<String> },
+    }
+
+    let outcome = {
+        let _guard = ctx.merge_lock.lock().unwrap();
+        match git::merge(integration, &branch, &merge_msg)? {
+            Merge::Done => {
+                git::remove_worktree(&ctx.paths, &task.id)?;
+                MergeOutcome::Done
+            }
+            Merge::Conflict => {
+                let integ_files = git::diff_names(integration, base_sha, "HEAD")?;
+                let task_files = git::changed(wt, base_sha)?;
+                let mut conflict_paths: Vec<String> = task_files
+                    .iter()
+                    .filter(|p| integ_files.contains(p))
+                    .cloned()
+                    .collect();
+                if conflict_paths.is_empty() {
+                    conflict_paths = task_files;
+                }
+                git::reset_hard(wt, &int_branch)?;
+                let new_base = git::head(wt)?;
+                MergeOutcome::Conflict {
+                    new_base,
+                    paths: conflict_paths,
+                }
+            }
+        }
+    };
+
+    match outcome {
+        MergeOutcome::Done => {
+            update_task(ctx, &task.id, "merge", "ok", |t| {
+                t.rt.status = Status::Merged;
+                t.rt.feedback = None;
+            })?;
+            Ok(Some(TaskResult::Merged))
+        }
+        MergeOutcome::Conflict { new_base, paths } => {
+            *base_sha = new_base;
+            let reason = format!("merge conflict with: {}", paths.join(", "));
+            update_task(ctx, &task.id, "merge", "conflict", |t| {
+                t.rt.status = Status::Impl;
+                t.rt.attempts += 1;
+                t.rt.approved = false;
+                t.rt.feedback = Some(reason);
+            })?;
+            Ok(None)
+        }
+    }
+}
+
+/// Runs one task through the state machine until it merges, blocks, needs approval, or waits on quota.
+pub fn run_task(ctx: &Ctx, task_id: &str) -> Result<TaskResult> {
+    let (slug, initial) = snapshot_task(ctx, task_id)?;
+    match initial.rt.status {
+        Status::Merged | Status::Skipped => return Ok(TaskResult::Merged),
+        Status::Blocked => return Ok(TaskResult::Blocked),
+        Status::NeedsApproval if !initial.rt.approved => return Ok(TaskResult::NeedsApproval),
+        _ => {}
+    }
+
+    let (integration, wt, mut base_sha) = {
+        let _guard = ctx.merge_lock.lock().unwrap();
+        let integ = git::ensure_integration(&ctx.paths, &slug)?;
+        let (wt, base) = git::task_worktree(&ctx.paths, &slug, task_id)?;
+        (integ, wt, base)
+    };
+
+    let mut limit_hits: HashMap<String, u32> = HashMap::new();
+
+    loop {
+        let (_, task) = snapshot_task(ctx, task_id)?;
+        match next_step(&task, &ctx.cfg) {
+            Step::Done => return Ok(TaskResult::Merged),
+            Step::AwaitApproval => return Ok(TaskResult::NeedsApproval),
+            Step::Block(reason) => {
+                let changed = git::changed(&wt, &base_sha)?;
+                write_escalation(&ctx.paths, &task, &reason, &changed, None)?;
+                update_task(ctx, task_id, "block", &reason, |t| {
+                    t.rt.status = Status::Blocked;
+                    if t.rt.feedback.is_none() {
+                        t.rt.feedback = Some(reason.clone());
+                    }
+                })?;
+                return Ok(TaskResult::Blocked);
+            }
+            Step::WriteTests => {
+                if !step_write_tests(ctx, &wt, &task, &mut limit_hits)? {
+                    return Ok(TaskResult::Waiting);
+                }
+            }
+            Step::Implement => {
+                if !step_implement(ctx, &wt, &task, &mut limit_hits)? {
+                    return Ok(TaskResult::Waiting);
+                }
+            }
+            Step::RunGates => step_run_gates(ctx, &wt, &task)?,
+            Step::Review => {
+                if let Some(res) = step_review(ctx, &wt, &base_sha, &task, &mut limit_hits)? {
+                    return Ok(res);
+                }
+            }
+            Step::Arbitrate => {
+                if let Some(res) = step_arbitrate(ctx, &wt, &base_sha, &task, &mut limit_hits)? {
+                    return Ok(res);
+                }
+            }
+            Step::Merge => {
+                if let Some(res) =
+                    step_merge(ctx, &integration, &wt, &mut base_sha, &slug, &task)?
+                {
+                    return Ok(res);
+                }
+            }
+        }
+    }
+}

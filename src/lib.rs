@@ -2,6 +2,7 @@ pub mod config;
 pub mod gates;
 pub mod git;
 pub mod guard;
+pub mod pipeline;
 pub mod plan;
 pub mod prompts;
 pub mod provider;
