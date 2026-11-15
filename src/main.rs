@@ -30,6 +30,8 @@ enum Cmd {
     Status,
     /// Show quota per pool.
     Quota,
+    /// Check agy still works through the egress filter (run after updating agy or claude).
+    Doctor,
     /// Show the efficiency report.
     Report,
     /// PreToolUse guard for workers.
@@ -130,7 +132,8 @@ fn main() -> ExitCode {
         Cmd::Skip { task } => run_control(|cwd| relay::scheduler::skip(cwd, &task)),
         Cmd::Land => run_land(),
         Cmd::Wait { max } => run_wait(max),
-        Cmd::Quota => run_quota(),
+        Cmd::Quota => run_quota(false),
+        Cmd::Doctor => run_quota(true),
         Cmd::Guard { format } => {
             let fmt = match format {
                 GuardFormat::Claude => "claude",
@@ -371,7 +374,7 @@ fn run_control(f: impl FnOnce(&std::path::Path) -> anyhow::Result<()>) -> ExitCo
     }
 }
 
-fn run_quota() -> ExitCode {
+fn run_quota(doctor: bool) -> ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -393,6 +396,11 @@ fn run_quota() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if doctor {
+        let (report, ok) = relay::quota::doctor(&cfg);
+        print!("{report}");
+        return ExitCode::from(u8::from(!ok));
+    }
     let view = relay::quota::read_all(&cfg, &paths);
     print!("{}", relay::quota::format_view(&view));
     ExitCode::SUCCESS

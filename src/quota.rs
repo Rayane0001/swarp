@@ -238,6 +238,28 @@ fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<W
     parsed
 }
 
+/// One uncached `agy /usage` through the egress filter: checks auth, the allowlist and the output format.
+/// Returns a report and whether everything passed.
+pub fn doctor(cfg: &Config) -> (String, bool) {
+    let version = |bin: &str| {
+        Command::new(bin).arg("--version").output().ok().map_or("missing".into(), |o| {
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        })
+    };
+    let log = dirs::state_dir().or_else(dirs::data_local_dir).map(|d| d.join("relay/egress-denied.log"));
+    let read_log = || log.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let before = read_log().len();
+    let pools = read_agy(cfg, None, crate::state::now()).len();
+    let after = read_log();
+    let denied = String::from_utf8_lossy(after.get(before..).unwrap_or_default()).trim().to_string();
+    let ok = pools > 0;
+    let mut report = format!("claude {}\nagy {}\nagy usage: {pools} pools\n", version("claude"), version("agy"));
+    if !denied.is_empty() {
+        report += &format!("blocked requests (add to agy_allowed_requests if usage fails):\n{denied}\n");
+    }
+    (report, ok)
+}
+
 /// Records a pause timestamp (unix seconds) for `pool` in `.relay/pauses.json`.
 pub fn pause(p: &Paths, pool: &str, until: i64) -> Result<()> {
     let path = p.dir.join("pauses.json");
