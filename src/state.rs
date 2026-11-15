@@ -251,6 +251,22 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + clamped_sec - offset_secs)
 }
 
+/// Days since the epoch in local time (changes at local midnight).
+pub fn local_day() -> i64 {
+    let out = Command::new("date").arg("+%z").output().ok();
+    let off = out
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|z| {
+            let z = z.trim();
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let h: i64 = z.get(1..3)?.parse().ok()?;
+            let m: i64 = z.get(3..5)?.parse().ok()?;
+            Some(sign * (h * 3600 + m * 60))
+        })
+        .unwrap_or(0);
+    (now() + off).div_euclid(86_400)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

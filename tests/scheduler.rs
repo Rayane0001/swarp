@@ -273,6 +273,7 @@ esac
             .current_dir(&r)
             .args(["plan", "import", file.to_str().unwrap()])
             .env("HOME", &home)
+            .env("RELAY_MITM_DIR", mitm_dir())
             .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
             .output()
@@ -283,6 +284,7 @@ esac
             .current_dir(&r)
             .args(["run", "--host", prov])
             .env("HOME", &home)
+            .env("RELAY_MITM_DIR", mitm_dir())
             .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
             .env("PATH", path_env)
@@ -341,6 +343,7 @@ esac
                 .current_dir(&r)
                 .args(["plan", "import", file.to_str().unwrap()])
                 .env("HOME", &home)
+                .env("RELAY_MITM_DIR", mitm_dir())
                 .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
                 .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
                 .output()
@@ -352,6 +355,7 @@ esac
             .current_dir(&r)
             .args(["run", "--host", "claude"])
             .env("HOME", &home)
+            .env("RELAY_MITM_DIR", mitm_dir())
             .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
             .env("PATH", &path_env)
@@ -391,6 +395,7 @@ esac
                 .current_dir(&r)
                 .args(["plan", "import", file.to_str().unwrap()])
                 .env("HOME", &home)
+                .env("RELAY_MITM_DIR", mitm_dir())
                 .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
                 .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
                 .output()
@@ -402,6 +407,7 @@ esac
             .current_dir(&r)
             .args(["run", "--host", "claude"])
             .env("HOME", &home)
+            .env("RELAY_MITM_DIR", mitm_dir())
             .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
             .env("PATH", &path_env)
@@ -457,6 +463,7 @@ esac
                 .current_dir(&r)
                 .args(["plan", "import", file.to_str().unwrap()])
                 .env("HOME", &home)
+                .env("RELAY_MITM_DIR", mitm_dir())
                 .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
                 .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
                 .output()
@@ -469,6 +476,7 @@ esac
             .current_dir(&r)
             .args(["run", "--host", "claude"])
             .env("HOME", &home)
+            .env("RELAY_MITM_DIR", mitm_dir())
             .env("XDG_CONFIG_HOME", tmp.path().join("xdg-config"))
             .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
             .env("PATH", &path_env)
@@ -477,4 +485,80 @@ esac
         assert_eq!(run.status.code(), Some(0), "reset unblocks: {}", err(&run));
         assert!(t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
     }
+}
+
+fn mitm_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share/relay/mitm")
+}
+
+fn import_slug(e: &Env, slug: &str, tasks: Vec<serde_json::Value>) -> Output {
+    let file = e.tmp.path().join(format!("{slug}.json"));
+    std::fs::write(&file, serde_json::json!({ "slug": slug, "tasks": tasks }).to_string()).unwrap();
+    e.relay(&["plan", "import", file.to_str().unwrap()])
+}
+
+#[test]
+fn milestones_land_then_next_plan_builds_on_them() {
+    let e = setup("", "", vec![task("T1", &[])]);
+    let o = e.relay(&["run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+
+    let refused = import_slug(&e, "second", vec![task("T2", &[])]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(err(&refused).contains("relay land"), "{}", err(&refused));
+
+    let o = e.relay(&["land"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(e.repo.join("done-T1.txt").exists(), "first milestone not on main");
+    assert_eq!(git(&e.repo, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert!(!e.repo.join(".relay/plan.json").exists());
+    assert!(std::fs::read_dir(e.repo.join(".relay/plans")).unwrap().count() >= 1);
+    let wt_root = e.repo.parent().unwrap().join(".worktrees/repo");
+    assert!(!wt_root.join("_integration").exists() && !wt_root.join("T1").exists());
+    assert_eq!(git(&e.repo, &["branch", "--list", "integration/*", "task/*"]), "");
+
+    let o = import_slug(&e, "second", vec![task("T2", &[])]);
+    assert!(o.status.success(), "{}", err(&o));
+    let o = e.relay(&["run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    let o = e.relay(&["land"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(e.repo.join("done-T1.txt").exists() && e.repo.join("done-T2.txt").exists());
+}
+
+#[test]
+fn land_refuses_unfinished_plan_and_dirty_checkout() {
+    let e = setup("FAKE_NEVER=1", "max_attempts = 1", vec![task("T1", &[])]);
+    assert_eq!(e.relay(&["run"]).status.code(), Some(3));
+    let o = e.relay(&["land"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("T1"), "{}", err(&o));
+
+    assert!(e.relay(&["skip", "T1"]).status.success());
+    std::fs::write(e.repo.join("README"), "changed\n").unwrap();
+    let o = e.relay(&["land"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("commit or stash"), "{}", err(&o));
+    assert!(e.repo.join(".relay/plan.json").exists());
+
+    git(&e.repo, &["checkout", "README"]);
+    let o = e.relay(&["land"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!e.repo.join("done-T1.txt").exists());
+}
+
+#[test]
+fn wait_reports_finished_or_still_running() {
+    let e = setup("", "", vec![task("T1", &[])]);
+    let o = e.relay(&["wait", "--max", "1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("0/1 merged"));
+
+    let p = relay::state::paths(&e.repo).unwrap();
+    let lock = relay::state::lock(&p).unwrap();
+    let t0 = Instant::now();
+    let o = e.relay(&["wait", "--max", "1"]);
+    assert_eq!(o.status.code(), Some(4), "{}", err(&o));
+    assert!(t0.elapsed() < Duration::from_secs(10));
+    drop(lock);
 }

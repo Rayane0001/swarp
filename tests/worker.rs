@@ -200,6 +200,7 @@ fn run_fake_agy(
         .current_dir(&r)
         .args(["plan", "import", plan_file.to_str().unwrap()])
         .env("HOME", &home)
+        .env("RELAY_MITM_DIR", mitm_dir())
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg-cfg"))
         .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
         .output()
@@ -210,6 +211,7 @@ fn run_fake_agy(
         .current_dir(&r)
         .args(["run", "--host", "agy"])
         .env("HOME", &home)
+        .env("RELAY_MITM_DIR", mitm_dir())
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg-cfg"))
         .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
         .env("PATH", path_env)
@@ -354,4 +356,8 @@ fn agy_agents_include_finish_tool() {
     assert!(worker_md.contains("finish"), "worker.md must allow finish tool:\n{worker_md}");
     assert!(reader_md.contains("finish"), "reader.md must allow finish tool:\n{reader_md}");
     assert!(!reader_md.contains("run_command") && !reader_md.contains("write_file") && !reader_md.contains("edit_file"));
+}
+
+fn mitm_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share/relay/mitm")
 }

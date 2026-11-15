@@ -109,3 +109,35 @@ fn skills_have_no_anchoring() {
         }
     }
 }
+
+#[test]
+fn install_without_host_covers_every_host_on_path() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("agy");
+    std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(["host", "install"])
+        .env("HOME", home.path())
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(home.path().join(".gemini/config/skills/relay-run/SKILL.md").exists());
+    assert!(!home.path().join(".claude").exists());
+
+    let empty = tempfile::tempdir().unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+        .args(["host", "install"])
+        .env("HOME", empty.path())
+        .env("PATH", empty.path())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}

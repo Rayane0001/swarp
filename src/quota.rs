@@ -186,7 +186,7 @@ pub fn record_claude_statusline(raw: &[u8]) {
     }
 }
 
-fn read_agy(dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
+fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
     if let Some(d) = dir {
         let path = d.join("agy-usage.json");
         if let Ok(meta) = std::fs::metadata(&path)
@@ -206,8 +206,21 @@ fn read_agy(dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
 
     let mut cmd = Command::new("agy");
     cmd.args(["-p", "/usage", "--output-format", "json"])
-        .stdin(Stdio::null());
-    let Ok(Some(out)) = crate::gates::output_timeout(cmd, 60) else {
+        .stdin(Stdio::null())
+        .env_clear();
+    for (k, v) in crate::provider::env_for(cfg, Provider::Agy) {
+        cmd.env(k, v);
+    }
+    let Ok(ctl) = crate::worker::neutral_tempdir() else {
+        return HashMap::new();
+    };
+    let Ok(vars) = crate::proxy::env(&cfg.agy_allowed_requests, ctl.path()) else {
+        return HashMap::new();
+    };
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    let Ok(Some(out)) = crate::gates::run_detached(cmd, None, 60, ctl.path()) else {
         return HashMap::new();
     };
     if !out.status.success() {
@@ -262,7 +275,7 @@ pub fn read_all(cfg: &Config, p: &Paths) -> QuotaView {
         Vec::new()
     };
     let agy_map = if has_agy {
-        read_agy(dir.as_deref(), now)
+        read_agy(cfg, dir.as_deref(), now)
     } else {
         HashMap::new()
     };

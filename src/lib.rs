@@ -6,6 +6,7 @@ pub mod host;
 pub mod pipeline;
 pub mod plan;
 pub mod prompts;
+pub mod proxy;
 pub mod provider;
 pub mod quota;
 pub mod report;

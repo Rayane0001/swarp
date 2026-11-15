@@ -1,4 +1,4 @@
-//! Parallel task scheduler (`relay run`) and plan control commands (`next`, `approve`, `skip`).
+//! Parallel task scheduler (`relay run`) and plan control commands (`next`, `approve`, `skip`, `land`, `wait`).
 
 use crate::config::{Config, Provider};
 use crate::git;
@@ -103,9 +103,19 @@ fn wait_seconds(cfg: &Config, paths: &Paths) -> u64 {
         .filter(|&ts| ts > now)
         .min();
     match earliest {
-        Some(ts) => ((ts - now) as u64).clamp(1, 3600),
+        Some(ts) => ((ts - now) as u64).clamp(1, 3600) + wake_jitter(cfg.wake_jitter_s),
         None => 60,
     }
+}
+
+fn wake_jitter(max_s: u64) -> u64 {
+    if max_s == 0 {
+        return 0;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) % (max_s + 1)
 }
 
 /// Runs ready tasks in parallel up to `parallel` threads, sleeping on quota exhaustion.
@@ -285,4 +295,54 @@ pub fn skip(start: &Path, task_id: &str) -> Result<()> {
     plan::save(&paths, &plan)?;
     state::journal(&paths, task_id, "skip", "ok")?;
     Ok(())
+}
+
+/// Lands a finished plan: merges its integration branch into the main checkout's branch, removes its
+/// worktrees and branches, and archives the plan and its escalations under `.relay/plans/`.
+pub fn land(start: &Path) -> Result<String> {
+    let paths = state::paths(start)?;
+    let _lock = state::lock(&paths)?;
+    let plan = plan::load(&paths).context("no plan imported")?;
+    let open: Vec<&str> = plan
+        .tasks
+        .iter()
+        .filter(|t| !matches!(t.rt.status, Status::Merged | Status::Skipped))
+        .map(|t| t.id.as_str())
+        .collect();
+    if !open.is_empty() {
+        bail!("plan {} is not finished: {} must be merged or skipped", plan.slug, open.join(", "));
+    }
+    let ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
+    let target = git::land(&paths, &plan.slug, &ids)?;
+
+    let archive = paths.dir.join("plans");
+    std::fs::create_dir_all(&archive).with_context(|| format!("cannot create {}", archive.display()))?;
+    let stem = format!("{}-{}", plan.slug, state::now());
+    std::fs::rename(paths.dir.join("plan.json"), archive.join(format!("{stem}.json")))
+        .context("cannot archive plan.json")?;
+    let esc = paths.dir.join("escalations");
+    if esc.exists() {
+        std::fs::rename(&esc, archive.join(format!("{stem}-escalations")))
+            .context("cannot archive escalations")?;
+    }
+    state::journal(&paths, &plan.slug, "land", &target)?;
+    let merged = plan.tasks.iter().filter(|t| t.rt.status == Status::Merged).count();
+    Ok(format!("landed {} into {target}: {merged}/{} tasks merged", plan.slug, plan.tasks.len()))
+}
+
+/// Blocks until no run holds the lock or `max_secs` elapse. Returns true when no run is active.
+pub fn wait(start: &Path, max_secs: u64) -> Result<bool> {
+    let paths = state::paths(start)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(max_secs);
+    loop {
+        match state::lock(&paths) {
+            Ok(_lock) => return Ok(true),
+            Err(e) if format!("{e:#}").contains("another relay run is active") => {}
+            Err(e) => return Err(e),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }

@@ -410,18 +410,54 @@ fn is_blocked_worker_env(name: &str) -> bool {
     }
     let upper = name.to_ascii_uppercase();
     upper.starts_with("RELAY_")
+        || matches!(
+            upper.as_str(),
+            "XDG_CONFIG_HOME" | "XDG_CACHE_HOME" | "XDG_DATA_HOME" | "TMPDIR"
+        )
         || [
-            "ANTHROPIC_",
-            "CLAUDE_",
-            "GEMINI_",
+            "ANTHROPIC",
+            "CLAUDE",
+            "GEMINI",
             "GOOGLE_",
             "OPENAI_",
             "CODEX_",
-            "AGY_",
-            "ANTIGRAVITY_",
+            "AGY",
+            "ANTIGRAVITY",
         ]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
+}
+
+fn is_blocked_path_entry(dir: &Path, provider: Provider) -> bool {
+    dir.components().any(|c| {
+        let std::path::Component::Normal(seg) = c else {
+            return false;
+        };
+        let lower = seg.to_string_lossy().to_ascii_lowercase();
+        if lower == ".relay" {
+            return true;
+        }
+        match provider {
+            Provider::Claude => matches!(
+                lower.as_str(),
+                ".gemini" | ".agents" | ".antigravity" | ".agy"
+            ),
+            Provider::Agy => matches!(lower.as_str(), ".claude" | ".anthropic"),
+            Provider::Fake => matches!(
+                lower.as_str(),
+                ".claude" | ".anthropic" | ".gemini" | ".agents" | ".antigravity" | ".agy"
+            ),
+        }
+    })
+}
+
+fn sanitize_path(raw: &str, provider: Provider) -> String {
+    let kept: Vec<_> = std::env::split_paths(raw)
+        .filter(|p| !is_blocked_path_entry(p, provider))
+        .collect();
+    std::env::join_paths(kept)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw.to_string())
 }
 
 const FORCED_ENV: [(&str, &str); 5] = [
@@ -445,6 +481,13 @@ pub fn env_for(cfg: &Config, provider: Provider) -> Vec<(String, String)> {
             !is_blocked_worker_env(k)
                 && !FORCED_ENV.iter().any(|(fk, _)| fk == k)
                 && cfg.env_allow.iter().any(|allowed| allowed == k)
+        })
+        .map(|(k, v)| {
+            if k == "PATH" {
+                (k, sanitize_path(&v, provider))
+            } else {
+                (k, v)
+            }
         })
         .collect();
     vars.extend(

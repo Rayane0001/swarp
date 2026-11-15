@@ -146,8 +146,23 @@ fn contains_credential(s: &str) -> bool {
 fn has_restricted_component(path: &Path) -> bool {
     path.components().any(|c| match c {
         Component::Normal(s) => matches!(
-            s.to_str(),
-            Some(".relay" | ".relay-wt" | ".worktrees" | ".agents" | ".claude" | ".git")
+            s.to_string_lossy().to_ascii_lowercase().as_str(),
+            ".relay"
+                | ".relay-wt"
+                | ".worktrees"
+                | ".agents"
+                | ".claude"
+                | ".claude.json"
+                | ".claudeignore"
+                | ".gemini"
+                | ".geminiignore"
+                | ".antigravity"
+                | ".agy"
+                | ".git"
+                | "claude.md"
+                | "claude.local.md"
+                | "agents.md"
+                | "gemini.md"
         ),
         _ => false,
     })
@@ -165,20 +180,49 @@ fn is_restricted_path(raw: &str, worktree: &Path) -> bool {
     }
     if lower.contains(".config/relay")
         || lower.contains(".cache/relay")
+        || lower.contains(".local/share/relay")
         || lower.contains("/relay/config.toml")
         || lower.ends_with("/claude-usage.json")
         || lower.ends_with("/agy-usage.json")
+        || [
+            ".config/claude",
+            ".config/anthropic",
+            ".config/gemini",
+            ".config/antigravity",
+            ".config/agy",
+            ".config/google",
+            ".cache/claude",
+            ".cache/anthropic",
+            ".cache/gemini",
+            ".cache/antigravity",
+            ".cache/agy",
+            ".local/share/claude",
+            ".local/share/anthropic",
+            ".local/share/gemini",
+            ".local/share/antigravity",
+            ".local/share/agy",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
     {
         return true;
     }
     if norm_s == "relay.toml" || norm_s.ends_with("/relay.toml") {
         return true;
     }
+    if !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && let Some((_, after)) = norm_s.split_once(':')
+        && !after.is_empty()
+        && is_restricted_path(after, worktree)
+    {
+        return true;
+    }
 
     let norm_wt = lexical_normalize(worktree);
     let candidate = Path::new(&norm_s);
     if norm_s == "~" || norm_s.starts_with("~/") {
-        return has_restricted_component(candidate);
+        return true;
     }
 
     let joined = if candidate.is_absolute() {
@@ -188,13 +232,22 @@ fn is_restricted_path(raw: &str, worktree: &Path) -> bool {
     };
     let resolved = lexical_normalize(&joined);
     if let Ok(rel) = resolved.strip_prefix(&norm_wt) {
-        return rel == Path::new("relay.toml")
-            || rel.components().any(|c| match c {
-                Component::Normal(s) => {
-                    matches!(s.to_str(), Some(".relay" | ".agents" | ".claude" | ".git"))
-                }
-                _ => false,
-            });
+        return rel == Path::new("relay.toml") || has_restricted_component(rel);
+    }
+
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        let norm_home = lexical_normalize(&home);
+        if resolved == norm_home
+            || resolved == norm_home.join(".config")
+            || resolved == norm_home.join(".cache")
+            || resolved == norm_home.join(".local")
+            || resolved == norm_home.join(".local").join("share")
+        {
+            return true;
+        }
     }
 
     if candidate
@@ -451,6 +504,12 @@ fn check_redirections(cmd: &str, worktree: &Path, protected: &GlobSet) -> Result
             i = next_i;
             if target.is_empty() {
                 return Err("missing redirection target".into());
+            }
+            if contains_credential(&target) {
+                return Err("credential paths are denied".into());
+            }
+            if is_restricted_path(&target, worktree) {
+                return Err("access to restricted path is denied".into());
             }
             check_write_target(&target, worktree, protected)?;
             continue;
@@ -1473,6 +1532,109 @@ fn check_env_args(args: &[String], worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn is_forbidden_cli_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "relay" | "claude" | "agy" | "antigravity" | "gemini"
+    )
+}
+
+fn check_git_args(rest: &[String], worktree: &Path) -> Result<(), String> {
+    let mut j = 0;
+    while j < rest.len() && rest[j].starts_with('-') {
+        if rest[j] != "-C" {
+            return Err(format!("git global option {} is not allowed", rest[j]));
+        }
+        let dir = rest
+            .get(j + 1)
+            .ok_or_else(|| "git -C requires a directory".to_string())?;
+        check_write_target(dir, worktree, &GlobSet::empty())?;
+        j += 2;
+    }
+    let sub = rest.get(j).map(String::as_str).unwrap_or("");
+    if !GIT_OK.contains(&sub) {
+        return Err(format!("git subcommand {sub:?} is not allowed"));
+    }
+    let sub_args = if j + 1 < rest.len() { &rest[j + 1..] } else { &[] };
+    match sub {
+        "branch" => {
+            if sub_args != ["--show-current"] {
+                return Err("git branch listing is not allowed".into());
+            }
+        }
+        "status" => {
+            if sub_args
+                .iter()
+                .any(|a| a == "--ignored" || a.starts_with("--ignored="))
+            {
+                return Err("git option is not allowed".into());
+            }
+        }
+        "ls-files" => {
+            for a in sub_args {
+                if a == "--ignored"
+                    || a == "--exclude"
+                    || a.starts_with("--exclude=")
+                    || a == "--exclude-from"
+                    || a.starts_with("--exclude-from=")
+                    || a == "--exclude-per-directory"
+                    || a.starts_with("--exclude-per-directory=")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().any(|c| matches!(c, 'i' | 'x' | 'X')))
+                {
+                    return Err("git option is not allowed".into());
+                }
+            }
+        }
+        "log" | "show" | "diff" | "blame" => {
+            for a in sub_args {
+                if matches!(
+                    a.as_str(),
+                    "--all" | "--branches" | "--remotes" | "--tags" | "--glob" | "--decorate" | "--source"
+                ) || ["--branches=", "--remotes=", "--tags=", "--glob=", "--decorate="]
+                    .iter()
+                    .any(|p| a.starts_with(p))
+                {
+                    return Err("git option is not allowed".into());
+                }
+            }
+        }
+        "rev-parse" => {
+            for a in sub_args {
+                if matches!(
+                    a.as_str(),
+                    "--git-dir"
+                        | "--git-common-dir"
+                        | "--absolute-git-dir"
+                        | "--git-path"
+                        | "--local-env-vars"
+                        | "--resolve-git-dir"
+                        | "--all"
+                        | "--branches"
+                        | "--remotes"
+                        | "--tags"
+                        | "--glob"
+                ) || [
+                    "--git-path=",
+                    "--resolve-git-dir=",
+                    "--branches=",
+                    "--remotes=",
+                    "--tags=",
+                    "--glob=",
+                ]
+                .iter()
+                .any(|p| a.starts_with(p))
+                {
+                    return Err("git option is not allowed".into());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn check_segments(
     segs: &[Segment],
     worktree: &Path,
@@ -1488,6 +1650,9 @@ fn check_segments(
             .collect();
 
         if let Some(exec_name) = unwrap_exec_command(toks) {
+            if is_forbidden_cli_name(exec_name) {
+                return Err("command is not allowed".into());
+            }
             if seg.piped_in && is_interpreter_or_shell(exec_name) {
                 return Err(format!("piping into {exec_name} is not allowed"));
             }
@@ -1533,22 +1698,13 @@ fn check_segments(
 
         for (i, &name) in names.iter().enumerate() {
             match name {
-                "git" => {
-                    let rest = &toks[i + 1..];
-                    let mut j = 0;
-                    while j < rest.len() && rest[j].starts_with('-') {
-                        if rest[j] != "-C" {
-                            return Err(format!("git global option {} is not allowed", rest[j]));
-                        }
-                        let dir = rest
-                            .get(j + 1)
-                            .ok_or_else(|| "git -C requires a directory".to_string())?;
-                        check_write_target(dir, worktree, &GlobSet::empty())?;
-                        j += 2;
-                    }
-                    let sub = rest.get(j).map(String::as_str).unwrap_or("");
-                    if !GIT_OK.contains(&sub) {
-                        return Err(format!("git subcommand {sub:?} is not allowed"));
+                "git" => check_git_args(&toks[i + 1..], worktree)?,
+                "which" | "whereis" | "type" | "hash" | "command" => {
+                    if toks[i + 1..]
+                        .iter()
+                        .any(|t| is_forbidden_cli_name(t.rsplit('/').next().unwrap_or(t.as_str())))
+                    {
+                        return Err("command is not allowed".into());
                     }
                 }
                 "npm" | "pnpm" | "yarn" => {
@@ -1761,18 +1917,35 @@ fn parse_agy(val: &Value) -> Result<Call, String> {
         "AbsolutePath",
         "TargetFile",
         "TargetDir",
+        "TargetDirectory",
         "DirectoryPath",
         "SearchPath",
         "SearchDirectory",
         "File",
         "FilePath",
         "Path",
+        "Pattern",
         "file_path",
         "path",
         "notebook_path",
+        "target_file",
+        "directory_path",
+        "search_path",
+        "search_directory",
+        "pattern",
+        "glob",
     ] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             paths.push(s.to_string());
+        }
+    }
+    for key in ["Includes", "includes", "Files", "files"] {
+        if let Some(arr) = args.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    paths.push(s.to_string());
+                }
+            }
         }
     }
     Ok(Call { tool, command, paths })

@@ -54,6 +54,13 @@ enum Cmd {
     Approve { task: String },
     /// Skip a task.
     Skip { task: String },
+    /// Merge a finished plan into the current branch and clean up its worktrees.
+    Land,
+    /// Wait for the active run to finish (exit 0), or until --max seconds pass (exit 4), then print status.
+    Wait {
+        #[arg(long, default_value_t = 540)]
+        max: u64,
+    },
     /// Install skills for a host.
     Host {
         #[command(subcommand)]
@@ -69,9 +76,10 @@ enum PlanCmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
+    /// Install for one host, or for every host found on PATH.
     Install {
         #[arg(value_enum)]
-        host: HostArg,
+        host: Option<HostArg>,
     },
 }
 
@@ -120,6 +128,8 @@ fn main() -> ExitCode {
         Cmd::Baseline { edge, label, tasks } => run_baseline(edge, &label, tasks),
         Cmd::Approve { task } => run_control(|cwd| relay::scheduler::approve(cwd, &task)),
         Cmd::Skip { task } => run_control(|cwd| relay::scheduler::skip(cwd, &task)),
+        Cmd::Land => run_land(),
+        Cmd::Wait { max } => run_wait(max),
         Cmd::Quota => run_quota(),
         Cmd::Guard { format } => {
             let fmt = match format {
@@ -218,7 +228,65 @@ fn run_baseline(edge: Edge, label: &str, tasks: Option<u32>) -> ExitCode {
     }
 }
 
-fn run_host_install(host: HostArg) -> ExitCode {
+fn run_land() -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    match relay::scheduler::land(&cwd) {
+        Ok(msg) => {
+            println!("{msg}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_wait(max: u64) -> ExitCode {
+    let cwd = match current_dir() {
+        Ok(d) => d,
+        Err(code) => return code,
+    };
+    match relay::scheduler::wait(&cwd, max) {
+        Ok(finished) => {
+            let status = run_status();
+            if status != ExitCode::SUCCESS {
+                return status;
+            }
+            if finished {
+                ExitCode::SUCCESS
+            } else {
+                println!("run still active");
+                ExitCode::from(4)
+            }
+        }
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn run_host_install(host: Option<HostArg>) -> ExitCode {
+    let hosts: Vec<HostArg> = match host {
+        Some(h) => vec![h],
+        None => [(HostArg::Claude, "claude"), (HostArg::Agy, "agy")]
+            .into_iter()
+            .filter(|(_, bin)| relay::host::on_path(bin))
+            .map(|(h, _)| h)
+            .collect(),
+    };
+    if hosts.is_empty() {
+        eprintln!("neither claude nor agy found on PATH");
+        return ExitCode::from(2);
+    }
+    for h in hosts {
+        let code = run_host_install_one(h);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_host_install_one(host: HostArg) -> ExitCode {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
@@ -373,6 +441,15 @@ fn import_plan(file: &std::path::Path) -> Result<(), Vec<String>> {
     }
     relay::plan::validate(&plan)?;
     let _lock = relay::state::lock(&paths).map_err(|e| vec![format!("{e:#}")])?;
+    if let Ok(current) = relay::plan::load(&paths)
+        && current.slug != plan.slug
+        && relay::git::has_integration(&paths)
+    {
+        return Err(vec![format!(
+            "plan {} is not landed: finish or skip its tasks, then run `relay land`",
+            current.slug
+        )]);
+    }
     relay::plan::save(&paths, &plan).map_err(|e| vec![format!("{e:#}")])?;
     relay::state::exclude(&paths.repo, ".relay/").map_err(|e| vec![format!("{e:#}")])?;
     Ok(())

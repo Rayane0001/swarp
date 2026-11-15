@@ -1,10 +1,13 @@
 ---
 name: relay-plan
-description: Plan work for relay. Use when the owner wants something built with relay.
+description: Use for any request to build, fix, refactor, continue or finish software work in a repository, whether or not relay is mentioned. This is the default way to carry out such work.
 ---
-Goal: agree on a spec with the owner, then write .relay/spec.md and a plan that `relay plan import` accepts (`relay plan schema` prints the schema).
-- One outcome per task, with verifiable acceptance criteria, verify commands and test paths.
-- Goal and acceptance state outcomes, never steps or solutions.
+Goal: turn the owner's request into milestones that relay delivers with no further input from the owner.
+- The working directory must be a git repository without uncommitted tracked changes: create it or commit as needed. Run `relay init` when relay.toml is missing, and keep its gates equal to the project's build, test and lint commands.
+- When the request leaves the scope open, derive what remains from the repository and .relay/spec.md.
+- Decide every product, design and technical choice yourself and record each in .relay/spec.md. Ask the owner only for what nobody else can supply: credentials, accounts, or a decision that changes what the owner gets.
+- Each milestone is a usable increment. Plan only the next one, as a plan that `relay plan import` accepts (`relay plan schema` prints the schema), with a slug of its own.
+- One outcome per task, with verifiable acceptance criteria, verify commands and test paths. Goal and acceptance state outcomes, never steps or solutions.
 - difficulty hard only for tasks that need judgement; kind mechanical only for tasks with no logic.
 - Implement nothing yourself.
 Then use relay-run.

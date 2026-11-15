@@ -61,7 +61,8 @@ fn detect_gates(repo: &Path) -> Result<Vec<String>> {
     Ok(gates)
 }
 
-fn on_path(bin: &str) -> bool {
+/// True when `bin` is an executable file in a `PATH` directory.
+pub fn on_path(bin: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };

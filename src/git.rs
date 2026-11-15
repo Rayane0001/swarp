@@ -64,7 +64,12 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
 /// Refuses if the main checkout has tracked uncommitted changes on first creation.
 pub fn ensure_integration(p: &Paths, slug: &str) -> Result<PathBuf> {
     let wt = p.wt_root.join("_integration");
+    let branch = integration_branch(slug);
     if wt.exists() {
+        let current = git_ok(&wt, ["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
+        if current.trim() != branch {
+            bail!("a previous plan is not landed: finish or skip its tasks, then run `relay land`");
+        }
         return Ok(wt);
     }
 
@@ -76,7 +81,6 @@ pub fn ensure_integration(p: &Paths, slug: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&p.wt_root)
         .with_context(|| format!("cannot create {}", p.wt_root.display()))?;
 
-    let branch = integration_branch(slug);
     if branch_exists(&p.repo, &branch)? {
         git_ok(
             &p.repo,
@@ -299,6 +303,62 @@ pub fn remove_worktree(p: &Paths, task: &str) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// True when the integration worktree exists, i.e. some plan has run and is not landed yet.
+pub fn has_integration(p: &Paths) -> bool {
+    p.wt_root.join("_integration").exists()
+}
+
+/// Merges `integration/<slug>` into the branch checked out in the main checkout, then removes the plan's
+/// worktrees and branches. Returns the target branch. Refuses on tracked uncommitted changes, a detached
+/// HEAD, or a conflict (which is aborted, leaving everything as it was).
+pub fn land(p: &Paths, slug: &str, tasks: &[String]) -> Result<String> {
+    let branch = integration_branch(slug);
+    let target = git_ok(&p.repo, ["symbolic-ref", "--short", "-q", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .context("the main checkout is on a detached HEAD")?;
+    if branch_exists(&p.repo, &branch)? {
+        let dirty = git_ok(&p.repo, ["status", "--porcelain", "--untracked-files=no"])?;
+        if !dirty.trim().is_empty() {
+            bail!("commit or stash your changes first");
+        }
+        let out = git_raw(&p.repo, ["merge", "--no-edit", "-m", slug, &branch])?;
+        if !out.status.success() {
+            let merge_head = git_raw(&p.repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
+            if merge_head.status.success() {
+                git_ok(&p.repo, ["merge", "--abort"])?;
+                bail!("{branch} conflicts with {target}; nothing was changed");
+            }
+            bail!(
+                "git merge failed: {} {}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    let integ = p.wt_root.join("_integration");
+    for wt in tasks.iter().map(|t| p.wt_root.join(t)).chain([integ]) {
+        if wt.exists() {
+            git_ok(
+                &p.repo,
+                [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), wt.as_os_str()],
+            )?;
+        }
+    }
+    git_ok(&p.repo, ["worktree", "prune"])?;
+    let task_refs = git_ok(
+        &p.repo,
+        ["for-each-ref", "--format=%(refname:short)", &format!("refs/heads/task/{slug}/")],
+    )?;
+    for b in task_refs.lines().map(str::trim).filter(|b| !b.is_empty()).chain([branch.as_str()]) {
+        if branch_exists(&p.repo, b)? {
+            git_ok(&p.repo, ["branch", "-D", b])?;
+        }
+    }
+    Ok(target)
 }
 
 /// Integration branch name for a plan slug.

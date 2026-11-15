@@ -4,6 +4,7 @@ use crate::config::{Config, Provider};
 use crate::gates;
 use crate::plan::Task;
 use crate::prompts;
+use crate::proxy;
 use crate::provider::{self, CallSpec, Effort, Parsed};
 use crate::router::Role;
 use crate::state::{self, Paths};
@@ -252,6 +253,83 @@ fn append_ledger(
     }
 }
 
+pub(crate) struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn neutral_tempdir() -> std::io::Result<TempDirGuard> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = base.join(format!("iso-{pid}-{nanos:x}-{seq}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(TempDirGuard(dir));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create neutral tempdir",
+    ))
+}
+
+fn is_git_tracked(wt: &Path, rel: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["ls-files", "--error-unmatch", "--", rel])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn cleanup_agy_worktree_files(wt: &Path) {
+    for rel in [
+        ".agents/agents/worker.md",
+        ".agents/agents/reader.md",
+        ".agents/hooks.json",
+    ] {
+        let full = wt.join(rel);
+        if full.exists() && !is_git_tracked(wt, rel) {
+            let _ = std::fs::remove_file(&full);
+        }
+    }
+    for rel_dir in [".agents/agents", ".agents"] {
+        let dir = wt.join(rel_dir);
+        if let Ok(mut it) = std::fs::read_dir(&dir)
+            && it.next().is_none()
+        {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
 /// Executes one worker call end to end, saving run artifacts and appending to `.relay/ledger.jsonl`.
 #[allow(clippy::too_many_arguments)]
 pub fn call(
@@ -266,7 +344,22 @@ pub fn call(
     resume: Option<&str>,
     degraded: bool,
 ) -> Outcome {
-    let guard_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("relay"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("relay"));
+    let _hook_dir = neutral_tempdir().ok();
+    let guard_bin = _hook_dir
+        .as_ref()
+        .and_then(|d| {
+            let link = d.path().join("hook");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&exe, &link).ok().map(|()| link)
+            }
+            #[cfg(not(unix))]
+            {
+                None::<PathBuf>
+            }
+        })
+        .unwrap_or(exe);
     call_with_guard(cfg, p, wt, task, role, model, effort, prompt, resume, degraded, &guard_bin)
 }
 
@@ -311,6 +404,7 @@ pub fn call_with_guard(
     let mut prep_detail: Option<String> = None;
     let mut cmd_and_stdin: Option<(Command, Option<&[u8]>)> = None;
     let mut _guard_ctx_file = GuardCtxFile(None);
+    let mut _isolated_env_dir: Option<TempDirGuard> = None;
 
     match model_cfg.provider {
         Provider::Fake => match cfg.fake_command.as_deref() {
@@ -334,13 +428,41 @@ pub fn call_with_guard(
             None => prep_err = Some("missing fake_command".to_string()),
         },
         Provider::Claude | Provider::Agy => {
+            if model_cfg.provider == Provider::Claude {
+                cleanup_agy_worktree_files(wt);
+            }
             if model_cfg.provider == Provider::Agy
                 && let Err(e) = setup_agy(wt, guard_bin)
             {
                 prep_err = Some("worker setup failed".to_string());
                 prep_detail = Some(format!("setup_agy: {e:#}"));
             }
-            if prep_err.is_none() {
+            let iso_dir = if prep_err.is_none() {
+                match neutral_tempdir() {
+                    Ok(d) => {
+                        let ok = ["config", "cache", "data", "tmp"]
+                            .into_iter()
+                            .try_for_each(|sub| std::fs::create_dir_all(d.path().join(sub)));
+                        if let Err(e) = ok {
+                            prep_err = Some("worker setup failed".to_string());
+                            prep_detail = Some(format!("isolated env dir: {e}"));
+                            None
+                        } else {
+                            Some(d)
+                        }
+                    }
+                    Err(e) => {
+                        prep_err = Some("worker setup failed".to_string());
+                        prep_detail = Some(format!("isolated env tempdir: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if prep_err.is_none()
+                && let Some(iso) = iso_dir
+            {
                 let guards_dir = p.dir.join("guards");
                 if let Err(e) = std::fs::create_dir_all(&guards_dir) {
                     prep_err = Some("worker setup failed".to_string());
@@ -376,6 +498,24 @@ pub fn call_with_guard(
                         for (k, v) in provider::env_for(cfg, model_cfg.provider) {
                             cmd.env(k, v);
                         }
+                        if model_cfg.provider == Provider::Agy {
+                            match proxy::env(&cfg.agy_allowed_requests, iso.path()) {
+                                Ok(vars) => {
+                                    for (k, v) in vars {
+                                        cmd.env(k, v);
+                                    }
+                                }
+                                Err(e) => {
+                                    prep_err = Some("worker setup failed".to_string());
+                                    prep_detail = Some(format!("egress filter: {e}"));
+                                }
+                            }
+                        }
+                        cmd.env("XDG_CONFIG_HOME", iso.path().join("config"));
+                        cmd.env("XDG_CACHE_HOME", iso.path().join("cache"));
+                        cmd.env("XDG_DATA_HOME", iso.path().join("data"));
+                        cmd.env("TMPDIR", iso.path().join("tmp"));
+                        _isolated_env_dir = Some(iso);
                         cmd_and_stdin = Some((cmd, None));
                     }
                 }
@@ -393,7 +533,19 @@ pub fn call_with_guard(
         let _ = std::fs::write(&out_path, format!("{log_line}\n"));
         failed = Some(reason);
     } else if let Some((cmd, stdin_bytes)) = cmd_and_stdin {
-        match gates::run_timeout(cmd, stdin_bytes, cfg.worker_timeout_s) {
+        if model_cfg.provider == Provider::Agy && !proxy::count_call(cfg.agy_daily_cap) {
+            let _ = std::fs::write(&out_path, "daily cap reached\n");
+            append_ledger(p, task, role, model_cfg, effort, &parsed, t0.elapsed().as_secs_f64(), true, Some("daily cap reached"), degraded);
+            return Outcome { output: None, session: None, limit_hit: true, failed: Some("daily cap reached".into()) };
+        }
+        let ran = match &_isolated_env_dir {
+            #[cfg(unix)]
+            Some(iso) if model_cfg.provider == Provider::Agy => {
+                gates::run_detached(cmd, stdin_bytes, cfg.worker_timeout_s, iso.path())
+            }
+            _ => gates::run_timeout(cmd, stdin_bytes, cfg.worker_timeout_s),
+        };
+        match ran {
             Ok(Some(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
