@@ -377,11 +377,10 @@ pub fn head(dir: &Path) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
-/// Resets `dir` to `rev` and removes untracked non-ignored files.
-pub fn reset_hard(dir: &Path, rev: &str) -> Result<()> {
-    git_ok(dir, ["reset", "--hard", "-q", rev])?;
-    git_ok(dir, ["clean", "-fdq"])?;
-    Ok(())
+/// Merges `rev` into `dir`, leaving any conflict in the working tree, and returns the conflicted paths.
+pub fn merge_keeping_conflicts(dir: &Path, rev: &str) -> Result<Vec<String>> {
+    git_raw_with_env(dir, ["merge", "--no-ff", "--no-edit", rev], &NEUTRAL_GIT_ENV)?;
+    Ok(git_ok(dir, ["diff", "--name-only", "--diff-filter=U"])?.lines().map(str::to_string).collect())
 }
 
 /// Lists paths changed between `from` and `to` commits in `dir`.

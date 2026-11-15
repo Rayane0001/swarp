@@ -377,6 +377,9 @@ esac
     assert_eq!(pipeline::run_task(&ctx, "T2").unwrap(), TaskResult::Merged);
     let final_shared = std::fs::read_to_string(integ.join("shared.txt")).unwrap();
     assert!(final_shared.contains("t1") && final_shared.contains("t2"), "{final_shared}");
+    let journal = std::fs::read_to_string(ctx.paths.dir.join("journal.md")).unwrap();
+    assert_eq!(journal.matches("| tests | ok").count(), 1, "a conflict keeps the task's work: {journal}");
+    assert_eq!(final_shared.matches("t2").count(), 2, "the first implementation survived the conflict: {final_shared}");
     assert!(integ.join("tests/T2.sh").exists());
 }
 

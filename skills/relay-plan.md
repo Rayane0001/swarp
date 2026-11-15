@@ -7,7 +7,7 @@ Goal: turn the owner's request into milestones that relay delivers with no furth
 - When the request leaves the scope open, derive what remains from the repository and .relay/spec.md.
 - Decide every product, design and technical choice yourself and record each in .relay/spec.md. Ask the owner only for what nobody else can supply: credentials, accounts, or a decision that changes what the owner gets.
 - Each milestone is a usable increment. Plan only the next one, as a plan that `relay plan import` accepts (`relay plan schema` prints the schema), with a slug of its own.
-- Every task costs one worker a fresh read of the code, so use the fewest tasks: a task is the largest piece one worker can finish in one context. Put work on the same files in one task; split only work that is independent.
+- Every task costs one worker a fresh read of the code, and tasks that touch the same files collide. A milestone is therefore one task, sized so one worker can finish it in one context. Use several tasks only for parts that share no files, so they run in parallel.
 - Each task has verifiable acceptance criteria, verify commands, test paths and the files it reads or changes (`files`). Goal and acceptance state outcomes, never steps or solutions.
 - A task is done by one worker that writes its tests and its code, then relay runs the gates. difficulty hard adds an independent test author and a reviewer: only where a wrong result would be costly. kind mechanical only for tasks with no logic.
 - Implement nothing yourself.

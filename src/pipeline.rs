@@ -548,7 +548,7 @@ fn step_implement(
         .to_string();
 
     match status_str {
-        "test_disputed" => {
+        "test_disputed" if !owns_tests => {
             let new_disputes = task.rt.disputes + 1;
             update_task(ctx, &task.id, "impl", "test_disputed", |t| {
                 record_call(t);
@@ -561,7 +561,7 @@ fn step_implement(
                 };
             })?;
         }
-        "blocked" => {
+        "blocked" | "test_disputed" => {
             update_task(ctx, &task.id, "impl", &format!("fail: {summary}"), |t| {
                 record_call(t);
                 t.rt.status = Status::Impl;
@@ -849,96 +849,37 @@ fn step_merge(
     let merge_msg = format!("{}: {}", task.id, task.title);
     let int_branch = git::integration_branch(slug);
 
-    enum MergeOutcome {
-        Done,
-        Conflict {
-            new_base: String,
-            paths: Vec<String>,
-            next_status: Status,
-        },
-    }
-
-    let outcome = {
+    let conflicts = {
         let _guard = ctx.merge_lock.lock().unwrap();
         match git::merge(integration, &branch, &merge_msg)? {
             Merge::Done => {
                 git::remove_worktree(&ctx.paths, &task.id)?;
-                MergeOutcome::Done
+                None
             }
-            Merge::Conflict => {
-                let pre_reset_head = git::head(wt)?;
-                let integ_files = git::diff_names(integration, base_sha, "HEAD")?;
-                let task_files = git::changed(wt, base_sha)?;
-                let test_globs = compile_globs(
-                    ctx.cfg
-                        .test_globs
-                        .iter()
-                        .chain(task.tests.iter())
-                        .map(String::as_str),
-                    false,
-                )?;
-                let protected_globs = compile_globs(
-                    ctx.cfg.protected_globs.iter().map(String::as_str),
-                    false,
-                )?;
-                let test_files: Vec<String> = git::diff_names(wt, base_sha, &pre_reset_head)?
-                    .into_iter()
-                    .filter(|p| test_globs.is_match(p) && !protected_globs.is_match(p))
-                    .collect();
-                let test_conflict = test_files.iter().any(|p| integ_files.contains(p));
-
-                let mut conflict_paths: Vec<String> = task_files
-                    .iter()
-                    .filter(|p| integ_files.contains(p))
-                    .cloned()
-                    .collect();
-                if conflict_paths.is_empty() {
-                    conflict_paths = task_files;
-                }
-                git::reset_hard(wt, &int_branch)?;
-                let new_base = git::head(wt)?;
-                let next_status = if test_conflict {
-                    Status::Tests
-                } else {
-                    if !test_files.is_empty() {
-                        git::revert(wt, &pre_reset_head, &test_files)?;
-                        git::commit_all(wt, &format!("{}: tests", task.id))?;
-                    }
-                    Status::Impl
-                };
-                MergeOutcome::Conflict {
-                    new_base,
-                    paths: conflict_paths,
-                    next_status,
-                }
-            }
+            // Keep the task's work: bring the other work in and let the worker resolve what overlaps.
+            Merge::Conflict => Some((git::merge_keeping_conflicts(wt, &int_branch)?, git::head(integration)?)),
         }
     };
-
-    match outcome {
-        MergeOutcome::Done => {
-            update_task(ctx, &task.id, "merge", "ok", |t| {
-                t.rt.status = Status::Merged;
-                t.rt.feedback = None;
-            })?;
-            Ok(Some(TaskResult::Merged))
-        }
-        MergeOutcome::Conflict {
-            new_base,
-            paths,
-            next_status,
-        } => {
-            *base_sha = new_base;
-            let reason = format!("merge conflict with: {}", paths.join(", "));
-            update_task(ctx, &task.id, "merge", "conflict", |t| {
-                t.rt.status = next_status;
-                t.rt.attempts += 1;
-                t.rt.approved = false;
-                t.rt.feedback = Some(reason);
-            })?;
-            Ok(None)
-        }
-    }
+    let Some((paths, new_base)) = conflicts else {
+        update_task(ctx, &task.id, "merge", "ok", |t| {
+            t.rt.status = Status::Merged;
+            t.rt.feedback = None;
+        })?;
+        return Ok(Some(TaskResult::Merged));
+    };
+    *base_sha = new_base;
+    let reason = format!(
+        "Other finished work changed the same files. Conflict markers are in: {}. Resolve them so both changes hold.",
+        paths.join(", ")
+    );
+    update_task(ctx, &task.id, "merge", "conflict", |t| {
+        t.rt.status = Status::Impl;
+        t.rt.attempts += 1;
+        t.rt.approved = false;
+        t.rt.test_family = None;
+        t.rt.feedback = Some(reason);
+    })?;
+    Ok(None)
 }
 
 /// Runs one task through the state machine until it merges, blocks, needs approval, or waits on quota.
