@@ -27,6 +27,11 @@ agy_allowed_requests = [
   "www.googleapis.com/oauth2/v2/userinfo",
   "oauth2.googleapis.com/token",
 ]
+# Tunneled untouched so tools run by agy workers can fetch dependencies. Nothing else is reachable.
+agy_passthrough_hosts = [
+  "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
+  "crates.io", "index.crates.io", "static.crates.io", "proxy.golang.org", "sum.golang.org",
+]
 
 [[models]]
 id = "agy-opus"

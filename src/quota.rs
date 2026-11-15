@@ -214,7 +214,7 @@ fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<W
     let Ok(ctl) = crate::worker::neutral_tempdir() else {
         return HashMap::new();
     };
-    let Ok(vars) = crate::proxy::env(&cfg.agy_allowed_requests, ctl.path()) else {
+    let Ok(vars) = crate::proxy::env(&cfg.agy_allowed_requests, &cfg.agy_passthrough_hosts, ctl.path()) else {
         return HashMap::new();
     };
     for (k, v) in vars {

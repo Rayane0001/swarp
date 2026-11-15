@@ -499,7 +499,7 @@ pub fn call_with_guard(
                             cmd.env(k, v);
                         }
                         if model_cfg.provider == Provider::Agy {
-                            match proxy::env(&cfg.agy_allowed_requests, iso.path()) {
+                            match proxy::env(&cfg.agy_allowed_requests, &cfg.agy_passthrough_hosts, iso.path()) {
                                 Ok(vars) => {
                                     for (k, v) in vars {
                                         cmd.env(k, v);
