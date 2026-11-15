@@ -584,3 +584,18 @@ fn approve_during_run_is_applied_by_the_run() {
     assert!(journal.contains("| T1 | approve | ok"), "{journal}");
     let _ = run.wait();
 }
+
+#[test]
+fn land_on_a_moved_branch_keeps_the_work_aside_and_frees_the_next_plan() {
+    let e = setup("", "", vec![task("T1", &[])]);
+    assert_eq!(e.relay(&["run"]).status.code(), Some(0));
+    std::fs::write(e.repo.join("done-T1.txt"), "owner\n").unwrap();
+    git(&e.repo, &["add", "."]);
+    git(&e.repo, &["commit", "-qm", "owner work"]);
+    let o = e.relay(&["land"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("integration/demo"));
+    assert_eq!(std::fs::read_to_string(e.repo.join("done-T1.txt")).unwrap(), "owner\n");
+    assert_eq!(git(&e.repo, &["branch", "--list", "integration/*"]).trim(), "integration/demo");
+    assert!(import_slug(&e, "second", vec![task("T2", &[])]).status.success());
+}

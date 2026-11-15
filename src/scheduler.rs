@@ -332,7 +332,7 @@ pub fn land(start: &Path) -> Result<String> {
         bail!("plan {} is not finished: {} must be merged or skipped", plan.slug, open.join(", "));
     }
     let ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
-    let target = git::land(&paths, &plan.slug, &ids)?;
+    let (target, landed) = git::land(&paths, &plan.slug, &ids)?;
     if let Ok(cfg) = crate::config::load(&paths.repo) {
         // A skipped task may still hold its worker's saved conversation.
         plan.tasks.iter().filter_map(|t| t.rt.last_call.as_ref()).for_each(|(_, sid)| crate::worker::forget_session(&cfg, sid));
@@ -348,7 +348,11 @@ pub fn land(start: &Path) -> Result<String> {
         std::fs::rename(&esc, archive.join(format!("{stem}-escalations")))
             .context("cannot archive escalations")?;
     }
-    state::journal(&paths, &plan.slug, "land", &target)?;
+    state::journal(&paths, &plan.slug, "land", if landed { &target } else { "conflict" })?;
+    if !landed {
+        let branch = git::integration_branch(&plan.slug);
+        return Ok(format!("{target} moved and conflicts with {}: {target} is unchanged and the work stays on {branch}", plan.slug));
+    }
     let merged = plan.tasks.iter().filter(|t| t.rt.status == Status::Merged).count();
     Ok(format!("landed {} into {target}: {merged}/{} tasks merged", plan.slug, plan.tasks.len()))
 }

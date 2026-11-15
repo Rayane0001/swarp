@@ -7,4 +7,5 @@ Goal: deliver the owner's whole request autonomously. Wait for the owner only wh
 - Never read worker output, diffs or .relay/runs.
 - When relay exits with an error, remove its cause and run again.
 - Settle every blocked or approval-waiting task within the owner's goal, using its escalation file: `relay approve` to accept a dependency change or retry once, `relay skip` otherwise, and cover skipped work in a later milestone.
+- When `relay land` reports a conflict, the milestone is closed and its work stays on the branch it names: the next milestone's task brings that branch in.
 - When every task is merged or skipped, run `relay land`, tell the owner in a few lines what now works, then plan and run the next milestone with relay-plan without waiting.

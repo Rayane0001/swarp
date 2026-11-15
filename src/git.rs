@@ -313,13 +313,16 @@ pub fn has_integration(p: &Paths) -> bool {
 /// Merges `integration/<slug>` into the branch checked out in the main checkout, then removes the plan's
 /// worktrees and branches. Returns the target branch. Refuses on tracked uncommitted changes, a detached
 /// HEAD, or a conflict (which is aborted, leaving everything as it was).
-pub fn land(p: &Paths, slug: &str, tasks: &[String]) -> Result<String> {
+/// Returns the target branch and whether the plan's work reached it. On a conflict the target is left
+/// untouched and the integration branch is kept.
+pub fn land(p: &Paths, slug: &str, tasks: &[String]) -> Result<(String, bool)> {
     let branch = integration_branch(slug);
     let target = git_ok(&p.repo, ["symbolic-ref", "--short", "-q", "HEAD"])
         .map(|s| s.trim().to_string())
         .ok()
         .filter(|s| !s.is_empty())
         .context("the main checkout is on a detached HEAD")?;
+    let mut landed = true;
     if branch_exists(&p.repo, &branch)? {
         let dirty = git_ok(&p.repo, ["status", "--porcelain", "--untracked-files=no"])?;
         if !dirty.trim().is_empty() {
@@ -330,13 +333,14 @@ pub fn land(p: &Paths, slug: &str, tasks: &[String]) -> Result<String> {
             let merge_head = git_raw(&p.repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])?;
             if merge_head.status.success() {
                 git_ok(&p.repo, ["merge", "--abort"])?;
-                bail!("{branch} conflicts with {target}; nothing was changed");
+                landed = false;
+            } else {
+                bail!(
+                    "git merge failed: {} {}",
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
             }
-            bail!(
-                "git merge failed: {} {}",
-                String::from_utf8_lossy(&out.stdout).trim(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
         }
     }
     let integ = p.wt_root.join("_integration");
@@ -353,12 +357,12 @@ pub fn land(p: &Paths, slug: &str, tasks: &[String]) -> Result<String> {
         &p.repo,
         ["for-each-ref", "--format=%(refname:short)", &format!("refs/heads/task/{slug}/")],
     )?;
-    for b in task_refs.lines().map(str::trim).filter(|b| !b.is_empty()).chain([branch.as_str()]) {
+    for b in task_refs.lines().map(str::trim).filter(|b| !b.is_empty()).chain(landed.then_some(branch.as_str())) {
         if branch_exists(&p.repo, b)? {
             git_ok(&p.repo, ["branch", "-D", b])?;
         }
     }
-    Ok(target)
+    Ok((target, landed))
 }
 
 /// Integration branch name for a plan slug.
