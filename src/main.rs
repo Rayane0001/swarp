@@ -56,7 +56,7 @@ enum Cmd {
     Skip { task: String },
     /// Merge a finished plan into the current branch and clean up its worktrees.
     Land,
-    /// Wait for the active run to finish (exit 0), or until --max seconds pass (exit 4), then print status.
+    /// Wait for the run to end (exit 0), a task to need attention (exit 5) or --max seconds (exit 4); prints status.
     Wait {
         #[arg(long, default_value_t = 540)]
         max: u64,
@@ -248,17 +248,9 @@ fn run_wait(max: u64) -> ExitCode {
         Err(code) => return code,
     };
     match relay::scheduler::wait(&cwd, max) {
-        Ok(finished) => {
+        Ok(code) => {
             let status = run_status();
-            if status != ExitCode::SUCCESS {
-                return status;
-            }
-            if finished {
-                ExitCode::SUCCESS
-            } else {
-                println!("run still active");
-                ExitCode::from(4)
-            }
+            if status != ExitCode::SUCCESS { status } else { ExitCode::from(code) }
         }
         Err(e) => usage_err(&e),
     }

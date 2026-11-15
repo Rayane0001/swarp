@@ -533,11 +533,6 @@ pub fn call_with_guard(
         let _ = std::fs::write(&out_path, format!("{log_line}\n"));
         failed = Some(reason);
     } else if let Some((cmd, stdin_bytes)) = cmd_and_stdin {
-        if model_cfg.provider == Provider::Agy && !proxy::count_call(cfg.agy_daily_cap) {
-            let _ = std::fs::write(&out_path, "daily cap reached\n");
-            append_ledger(p, task, role, model_cfg, effort, &parsed, t0.elapsed().as_secs_f64(), true, Some("daily cap reached"), degraded);
-            return Outcome { output: None, session: None, limit_hit: true, failed: Some("daily cap reached".into()) };
-        }
         let ran = match &_isolated_env_dir {
             #[cfg(unix)]
             Some(iso) if model_cfg.provider == Provider::Agy => {

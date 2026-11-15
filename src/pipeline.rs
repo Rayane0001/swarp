@@ -911,6 +911,24 @@ fn step_merge(
 }
 
 /// Runs one task through the state machine until it merges, blocks, needs approval, or waits on quota.
+/// Installs JS dependencies from the lockfile into a fresh worktree, so gates run and no worker needs the network.
+fn install_deps(ctx: &Ctx, wt: &Path) -> std::result::Result<(), String> {
+    if !wt.join("package.json").is_file() || wt.join("node_modules").exists() {
+        return Ok(());
+    }
+    let cmd = if wt.join("pnpm-lock.yaml").is_file() {
+        "pnpm install --frozen-lockfile"
+    } else if wt.join("yarn.lock").is_file() {
+        "yarn install --frozen-lockfile"
+    } else if wt.join("package-lock.json").is_file() {
+        "npm ci"
+    } else {
+        "npm install"
+    };
+    let res = gates::run(wt, &[cmd.to_string()], ctx.cfg.gate_timeout_s);
+    if res.ok { Ok(()) } else { Err(format!("dependency install failed:\n{}", res.excerpt)) }
+}
+
 pub fn run_task(ctx: &Ctx, task_id: &str) -> Result<TaskResult> {
     let (slug, initial) = snapshot_task(ctx, task_id)?;
     match initial.rt.status {
@@ -926,6 +944,15 @@ pub fn run_task(ctx: &Ctx, task_id: &str) -> Result<TaskResult> {
         let (wt, base) = git::task_worktree(&ctx.paths, &slug, task_id)?;
         (integ, wt, base)
     };
+
+    if let Err(reason) = install_deps(ctx, &wt) {
+        update_task(ctx, task_id, "setup", "fail", |t| {
+            t.rt.status = Status::Blocked;
+            t.rt.feedback = Some(reason.clone());
+        })?;
+        write_escalation(&ctx.paths, &snapshot_task(ctx, task_id)?.1, &reason, &[], None)?;
+        return Ok(TaskResult::Blocked);
+    }
 
     let mut limit_hits: HashMap<String, u32> = HashMap::new();
 

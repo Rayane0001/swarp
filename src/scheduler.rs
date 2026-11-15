@@ -103,19 +103,9 @@ fn wait_seconds(cfg: &Config, paths: &Paths) -> u64 {
         .filter(|&ts| ts > now)
         .min();
     match earliest {
-        Some(ts) => ((ts - now) as u64).clamp(1, 3600) + wake_jitter(cfg.wake_jitter_s),
+        Some(ts) => ((ts - now) as u64).clamp(1, 3600),
         None => 60,
     }
-}
-
-fn wake_jitter(max_s: u64) -> u64 {
-    if max_s == 0 {
-        return 0;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos() as u64);
-    (nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) % (max_s + 1)
 }
 
 /// Runs ready tasks in parallel up to `parallel` threads, sleeping on quota exhaustion.
@@ -148,6 +138,7 @@ pub fn run(start: &Path, parallel: usize, host: Host) -> Result<i32> {
     let exit_code = std::thread::scope(|scope| -> i32 {
         let (tx, rx) = mpsc::channel::<(String, Result<TaskResult>)>();
         loop {
+            apply_pending(&ctx);
             let (done, ready_ids) = {
                 let guard = ctx.plan.lock().unwrap();
                 let done = all_terminal(&guard);
@@ -175,7 +166,9 @@ pub fn run(start: &Path, parallel: usize, host: Host) -> Result<i32> {
             }
 
             if !in_flight.is_empty() {
-                let (tid, res) = rx.recv().expect("worker sender alive");
+                let Ok((tid, res)) = rx.recv_timeout(Duration::from_secs(2)) else {
+                    continue;
+                };
                 in_flight.remove(&tid);
                 match res {
                     Ok(TaskResult::Waiting) => {
@@ -249,16 +242,12 @@ pub fn next(start: &Path) -> Result<Value> {
 }
 
 /// Unblocks a `Blocked` task (resetting attempts and arbiter state) or approves a `NeedsApproval` task.
-pub fn approve(start: &Path, task_id: &str) -> Result<()> {
-    let paths = state::paths(start)?;
-    let _lock = state::lock(&paths)?;
-    let mut plan = plan::load(&paths)?;
+fn apply_approve(plan: &mut Plan, task_id: &str) -> Result<()> {
     let task = plan
         .tasks
         .iter_mut()
         .find(|t| t.id == task_id)
         .with_context(|| format!("unknown task {task_id}"))?;
-
     match task.rt.status {
         Status::Blocked => {
             task.rt.status = Status::Todo;
@@ -268,33 +257,63 @@ pub fn approve(start: &Path, task_id: &str) -> Result<()> {
             task.rt.arbiter_used = false;
             task.rt.feedback = None;
         }
-        Status::NeedsApproval => {
-            task.rt.approved = true;
-        }
-        other => {
-            bail!("task {task_id} is {other:?}, cannot approve");
-        }
+        Status::NeedsApproval => task.rt.approved = true,
+        other => bail!("task {task_id} is {other:?}, cannot approve"),
     }
-
-    plan::save(&paths, &plan)?;
-    state::journal(&paths, task_id, "approve", "ok")?;
     Ok(())
 }
 
-/// Marks `task_id` as `Skipped`.
-pub fn skip(start: &Path, task_id: &str) -> Result<()> {
-    let paths = state::paths(start)?;
-    let _lock = state::lock(&paths)?;
-    let mut plan = plan::load(&paths)?;
+fn apply_skip(plan: &mut Plan, task_id: &str) -> Result<()> {
     let task = plan
         .tasks
         .iter_mut()
         .find(|t| t.id == task_id)
         .with_context(|| format!("unknown task {task_id}"))?;
     task.rt.status = Status::Skipped;
-    plan::save(&paths, &plan)?;
-    state::journal(&paths, task_id, "skip", "ok")?;
     Ok(())
+}
+
+/// Runs `apply` on the saved plan, or queues it for the active run to apply.
+fn control(start: &Path, verb: &str, task_id: &str, apply: fn(&mut Plan, &str) -> Result<()>) -> Result<()> {
+    let paths = state::paths(start)?;
+    let Ok(_lock) = state::lock(&paths) else {
+        let dir = paths.dir.join("pending");
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        std::fs::write(dir.join(format!("{verb} {task_id}")), "")?;
+        return Ok(());
+    };
+    let mut plan = plan::load(&paths)?;
+    apply(&mut plan, task_id)?;
+    plan::save(&paths, &plan)?;
+    state::journal(&paths, task_id, verb, "ok")
+}
+
+pub fn approve(start: &Path, task_id: &str) -> Result<()> {
+    control(start, "approve", task_id, apply_approve)
+}
+
+pub fn skip(start: &Path, task_id: &str) -> Result<()> {
+    control(start, "skip", task_id, apply_skip)
+}
+
+/// Applies approvals and skips queued while the run was active.
+fn apply_pending(ctx: &Ctx) {
+    let dir = ctx.paths.dir.join("pending");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(entry.path());
+        let Some((verb, id)) = name.split_once(' ') else { continue };
+        let mut plan = ctx.plan.lock().unwrap();
+        let applied = match verb {
+            "approve" => apply_approve(&mut plan, id),
+            "skip" => apply_skip(&mut plan, id),
+            _ => continue,
+        };
+        if applied.is_ok() && plan::save(&ctx.paths, &plan).is_ok() {
+            let _ = state::journal(&ctx.paths, id, verb, "ok");
+        }
+    }
 }
 
 /// Lands a finished plan: merges its integration branch into the main checkout's branch, removes its
@@ -330,18 +349,32 @@ pub fn land(start: &Path) -> Result<String> {
     Ok(format!("landed {} into {target}: {merged}/{} tasks merged", plan.slug, plan.tasks.len()))
 }
 
-/// Blocks until no run holds the lock or `max_secs` elapse. Returns true when no run is active.
-pub fn wait(start: &Path, max_secs: u64) -> Result<bool> {
+/// Attention-needing tasks (blocked or awaiting approval) in the saved plan.
+fn attention(paths: &Paths) -> usize {
+    plan::load(paths).map_or(0, |p| {
+        p.tasks
+            .iter()
+            .filter(|t| matches!(t.rt.status, Status::Blocked) || (t.rt.status == Status::NeedsApproval && !t.rt.approved))
+            .count()
+    })
+}
+
+/// Waits for the active run to end (0), a task to need attention (5) or `max_secs` to pass (4).
+pub fn wait(start: &Path, max_secs: u64) -> Result<u8> {
     let paths = state::paths(start)?;
+    let before = attention(&paths);
     let deadline = std::time::Instant::now() + Duration::from_secs(max_secs);
     loop {
         match state::lock(&paths) {
-            Ok(_lock) => return Ok(true),
+            Ok(_lock) => return Ok(0),
             Err(e) if format!("{e:#}").contains("another relay run is active") => {}
             Err(e) => return Err(e),
         }
+        if attention(&paths) > before {
+            return Ok(5);
+        }
         if std::time::Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(4);
         }
         std::thread::sleep(Duration::from_secs(2));
     }

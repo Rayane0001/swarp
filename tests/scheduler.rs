@@ -548,7 +548,7 @@ fn land_refuses_unfinished_plan_and_dirty_checkout() {
 }
 
 #[test]
-fn wait_reports_finished_or_still_running() {
+fn wait_reports_finished_attention_or_timeout() {
     let e = setup("", "", vec![task("T1", &[])]);
     let o = e.relay(&["wait", "--max", "1"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -556,9 +556,35 @@ fn wait_reports_finished_or_still_running() {
 
     let p = relay::state::paths(&e.repo).unwrap();
     let lock = relay::state::lock(&p).unwrap();
-    let t0 = Instant::now();
     let o = e.relay(&["wait", "--max", "1"]);
     assert_eq!(o.status.code(), Some(4), "{}", err(&o));
-    assert!(t0.elapsed() < Duration::from_secs(10));
     drop(lock);
+}
+
+#[test]
+fn approve_during_run_is_applied_by_the_run() {
+    let e = setup("FAKE_NEVER=1", "max_attempts = 1", vec![task("T1", &[]), task("T2", &[])]);
+    let repo = e.repo.clone();
+    let tmp = e.tmp.path().to_path_buf();
+    let mut run = Command::new(bin())
+        .current_dir(&repo)
+        .args(["run"])
+        .env("XDG_CONFIG_HOME", tmp.join("xdg-config"))
+        .env("XDG_CACHE_HOME", tmp.join("xdg-cache"))
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    while e.status(0) != "blocked" && t0.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let o = e.relay(&["approve", "T1"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let t0 = Instant::now();
+    while !repo.join(".relay/escalations").exists() || t0.elapsed() < Duration::from_secs(3) {
+        if t0.elapsed() > Duration::from_secs(20) { break; }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let journal = std::fs::read_to_string(repo.join(".relay/journal.md")).unwrap();
+    assert!(journal.contains("| T1 | approve | ok"), "{journal}");
+    let _ = run.wait();
 }

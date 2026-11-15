@@ -33,8 +33,6 @@ pub struct Config {
     pub host_reserve: f64,
     pub max_attempts: u32,
     pub parallel: usize,
-    pub agy_daily_cap: u64,
-    pub wake_jitter_s: u64,
     pub worker_timeout_s: u64,
     pub gate_timeout_s: u64,
     pub gates: Vec<String>,
