@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use relay::config::{Config, ModelCfg, Provider};
 use relay::pipeline::{self, Ctx, Step, TaskResult};
-use relay::plan::{self, Kind, Plan, Status, Task};
+use relay::plan::{self, Difficulty, Kind, Plan, Status, Task};
 use std::sync::Mutex;
 
 struct Env {
@@ -66,6 +66,7 @@ fn next_step_table() {
     };
     assert_eq!(with(&|_| {}), Step::WriteTests);
     assert_eq!(with(&|t| t.kind = Kind::Mechanical), Step::Implement);
+    assert_eq!(with(&|t| t.difficulty = Difficulty::Normal), Step::Implement);
     assert_eq!(with(&|t| t.rt.status = Status::Tests), Step::WriteTests);
     assert_eq!(with(&|t| t.rt.status = Status::Impl), Step::Implement);
     assert_eq!(with(&|t| t.rt.status = Status::Gates), Step::RunGates);
@@ -510,4 +511,14 @@ esac
         .collect();
     assert_eq!(calls, ["test_author", "test_author", "arbiter", "test_author", "implementer", "reviewer"]);
     assert!(!ctx.paths.dir.join("journal.md").exists() || !std::fs::read_to_string(ctx.paths.dir.join("journal.md")).unwrap().contains("edited protected paths"));
+}
+
+#[test]
+fn normal_task_is_one_worker_that_owns_the_tests_then_gates() {
+    let e = env_with("FAKE_OWN_TESTS=1", vec![model("a", "m1", "f", "p1")], |_, t| t.difficulty = Difficulty::Normal);
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["implementer", "implementer"], "no test author, no reviewer");
+    assert!(e.prompt("implementer", 1).contains("yours to write"));
+    assert!(e.prompt("implementer", 2).contains("missing test paths"));
+    assert!(e.integration().join("tests/t.sh").exists());
 }

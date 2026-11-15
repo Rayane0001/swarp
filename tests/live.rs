@@ -160,49 +160,34 @@ fn claude_worker_is_bare() {
 
 #[test]
 #[ignore]
-fn agy_worker_edits_without_bypass() {
+fn agy_implementer_edits_then_resumes_its_conversation() {
     let tmp = tempfile::tempdir().unwrap();
     let r = repo(tmp.path());
     let p = relay::state::paths(&r).unwrap();
     let cfg = defaults_cfg();
     let idx = model_idx(&cfg, "agy-hydrogen");
     let task = dummy_task("T1");
+    let call = |prompt: &str, resume: Option<&str>| {
+        worker::call_with_guard(&cfg, &p, &r, &task, Role::Implementer, idx, Effort::Medium, prompt, resume, false, Path::new(bin()))
+    };
+    let raw = |n: u32| std::fs::read_to_string(p.dir.join(format!("runs/T1/{n}-implementer.out"))).unwrap_or_default();
 
-    let prompt = format!(
-        "{}\n\nCreate a file named `x.txt` at the repository root containing `hello`.\nReturn status \"done\" and include \"x.txt\" in files_changed.",
-        prompts::preamble(Role::Implementer)
-    );
-
-    let out = worker::call_with_guard(
-        &cfg,
-        &p,
-        &r,
-        &task,
-        Role::Implementer,
-        idx,
-        Effort::Medium,
-        &prompt,
+    let first = call(
+        &format!(
+            "{}\n\nCreate a file named `x.txt` at the repository root containing `hello`.\nReturn status \"done\" and include \"x.txt\" in files_changed.",
+            prompts::preamble(Role::Implementer)
+        ),
         None,
-        false,
-        Path::new(bin()),
     );
-    assert_no_agy_session(&cfg, out.session.as_deref());
+    assert!(first.failed.is_none() && r.join("x.txt").is_file(), "{:?}\n{}", first.failed, raw(1));
+    let sid = first.session.expect("conversation id");
 
-    let raw_out = std::fs::read_to_string(p.dir.join("runs/T1/1-implementer.out")).unwrap_or_default();
-    assert!(
-        out.failed.is_none(),
-        "agy worker failed: {:?}\nraw out:\n{raw_out}",
-        out.failed
-    );
-    assert!(
-        out.output.is_some(),
-        "structured_output missing\nraw out:\n{raw_out}"
-    );
-    assert!(
-        r.join("x.txt").is_file(),
-        "x.txt was not created in {}\nraw out:\n{raw_out}",
-        r.display()
-    );
+    let second = call(&prompts::followup(Some("The file you created must contain `bye` instead.")), Some(&sid));
+    worker::forget_session(&cfg, &sid);
+    assert!(second.failed.is_none(), "{:?}\n{}", second.failed, raw(2));
+    assert_eq!(std::fs::read_to_string(r.join("x.txt")).unwrap().trim(), "bye", "{}", raw(2));
+    assert_eq!(second.session.as_deref(), Some(sid.as_str()), "resume keeps the conversation id");
+    assert_no_agy_session(&cfg, Some(&sid));
 }
 
 #[test]

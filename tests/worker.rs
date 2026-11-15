@@ -47,7 +47,8 @@ fn ledger(e: &Env) -> Vec<serde_json::Value> {
 
 #[test]
 fn fake_call_ok() {
-    let e = env("");
+    let mut e = env("");
+    e.task.rt.test_family = Some("f".into());
     let o = call(&e, Role::Implementer);
     assert!(o.failed.is_none(), "{:?}", o.failed);
     assert_eq!(o.output.as_ref().unwrap()["status"], "done");

@@ -170,7 +170,7 @@ fn next_reports_step() {
 }
 
 #[test]
-fn implementer_retry_does_not_resume_ephemeral_session() {
+fn implementer_retry_resumes_agy_conversation_only() {
     for (prov, bin_name, bad_flag) in [
         ("claude", "claude", "--resume"),
         ("agy", "agy", "--conversation"),
@@ -230,12 +230,8 @@ esac
         } else {
             format!(
                 r#"#!/bin/sh
-for a in "$@"; do
-  if [ "$a" = "{bad_flag}" ]; then
-    printf '{{"conversation_id":"00000000-0000-4000-8000-000000000001","status":"ERROR","response":"conversation not found"}}\n'
-    exit 1
-  fi
-done
+resumed=no
+for a in "$@"; do [ "$a" = "{bad_flag}" ] && resumed=yes; done
 case "$*" in
   *"--agent reader"*)
     printf '{{"conversation_id":"00000000-0000-4000-8000-000000000002","status":"SUCCESS","structured_output":{{"verdict":"approve","issues":[],"summary":"ok"}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n'
@@ -243,7 +239,7 @@ case "$*" in
   *)
     if [ ! -f "{ic}" ]; then
       touch "{ic}"
-    else
+    elif [ "$resumed" = yes ]; then
       echo ok > done.txt
     fi
     printf '{{"conversation_id":"00000000-0000-4000-8000-000000000001","status":"SUCCESS","structured_output":{{"status":"done","summary":"ok","files_changed":[]}},"usage":{{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0}}}}\n'

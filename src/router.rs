@@ -138,7 +138,7 @@ pub fn tier_for(role: Role, t: &Task) -> u8 {
     match role {
         Role::Arbiter => 1,
         Role::Implementer => {
-            if t.difficulty == Difficulty::Hard || t.rt.attempts >= 1 {
+            if t.difficulty == Difficulty::Hard || t.rt.attempts >= 2 {
                 1
             } else {
                 2

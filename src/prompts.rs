@@ -41,7 +41,12 @@ pub fn task_block(t: &Task, role: Role, extra: Option<&str>) -> String {
         lines.push(format!("Verify: {}", t.verify.join("; ")));
     }
     if !t.tests.is_empty() {
-        lines.push(format!("Tests: {}", t.tests.join(", ")));
+        let owner = match (role, t.rt.test_family.is_some()) {
+            (Role::Implementer, true) => " (fixed: never edit them; if one is wrong, stop and return status `test_disputed` with the reason)",
+            (Role::Implementer, false) => " (yours to write: they must check every acceptance criterion)",
+            _ => "",
+        };
+        lines.push(format!("Tests: {}{owner}", t.tests.join(", ")));
     }
     if !t.files.is_empty() {
         lines.push(format!("Files: {}", t.files.join(", ")));
@@ -66,6 +71,11 @@ pub fn task_block(t: &Task, role: Role, extra: Option<&str>) -> String {
 /// Builds the full prompt as `<preamble>\n\n<task_block>`.
 pub fn prompt(role: Role, t: &Task, extra: Option<&str>) -> String {
     format!("{}\n\n{}", preamble(role), task_block(t, role, extra))
+}
+
+/// Prompt for a worker resumed in its own conversation: the task is already known.
+pub fn followup(feedback: Option<&str>) -> String {
+    format!("The task is not finished.\n{}\nFix it and finish with the same schema.", feedback.unwrap_or_default())
 }
 
 /// Returns the JSON Schema string required for `role`'s structured output.

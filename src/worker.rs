@@ -170,7 +170,7 @@ fn validate_schema(schema: &Value, val: &Value) -> bool {
 
 fn build_protected(cfg: &Config, task: &Task, role: Role) -> String {
     let mut globs = cfg.protected_globs.clone();
-    if role == Role::Implementer {
+    if role == Role::Implementer && task.rt.test_family.is_some() {
         globs.extend(task.tests.iter().cloned());
         globs.extend(cfg.test_globs.iter().cloned());
     }
@@ -200,7 +200,8 @@ fn remove_path_if_exists(path: &Path, allow_dir: bool) {
     }
 }
 
-fn cleanup_agy_session(cfg: &Config, id: &str) {
+/// Deletes a saved agy conversation.
+pub fn forget_session(cfg: &Config, id: &str) {
     if !is_uuid(id) {
         return;
     }
@@ -557,11 +558,6 @@ pub fn call_with_guard(
                     model_cfg.provider,
                     &String::from_utf8_lossy(&out.stdout),
                 );
-                if model_cfg.provider == Provider::Agy
-                    && let Some(id) = parsed.session.as_deref()
-                {
-                    cleanup_agy_session(cfg, id);
-                }
                 let stderr_lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
                 let stderr_unavail = (!out.status.success() || parsed.error.is_some())
                     && (provider::is_auth_error(&stderr_lower)
@@ -599,6 +595,14 @@ pub fn call_with_guard(
         }
     } else {
         failed = Some("internal error".to_string());
+    }
+
+    // An implementer's conversation is kept for its retries; the pipeline deletes it when the task ends.
+    if model_cfg.provider == Provider::Agy
+        && (role != Role::Implementer || failed.is_some())
+        && let Some(id) = parsed.session.as_deref()
+    {
+        forget_session(cfg, id);
     }
 
     append_ledger(

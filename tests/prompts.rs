@@ -36,7 +36,7 @@ fn no_anchoring() {
 fn block_order_and_omissions() {
     let t = task();
     assert_eq!(
-        prompts::task_block(&t, Role::Implementer, None),
+        prompts::task_block(&t, Role::Reviewer, None),
         "Task T1: title T1\nGoal: g\nAcceptance:\n- a1\n- a2\nVerify: v1; v2\nTests: t1, t 2"
     );
     assert_eq!(
@@ -113,4 +113,14 @@ fn files_and_test_author_notes_reach_the_implementer() {
     let im = prompts::task_block(&t, Role::Implementer, None);
     assert!(im.contains("Files: src/a.rs, src/b.rs") && im.contains("Test author notes: n1"));
     assert!(!prompts::task_block(&t, Role::Reviewer, None).contains("notes"));
+}
+
+#[test]
+fn implementer_owns_tests_unless_a_test_author_wrote_them() {
+    let mut t = task();
+    assert!(prompts::prompt(Role::Implementer, &t, None).contains("yours to write"));
+    t.rt.test_family = Some("f".into());
+    let p = prompts::prompt(Role::Implementer, &t, None);
+    assert!(p.contains("never edit them") && !p.contains("yours to write"));
+    assert!(prompts::followup(Some("gate output")).contains("gate output"));
 }

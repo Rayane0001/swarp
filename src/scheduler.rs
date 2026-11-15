@@ -333,6 +333,10 @@ pub fn land(start: &Path) -> Result<String> {
     }
     let ids: Vec<String> = plan.tasks.iter().map(|t| t.id.clone()).collect();
     let target = git::land(&paths, &plan.slug, &ids)?;
+    if let Ok(cfg) = crate::config::load(&paths.repo) {
+        // A skipped task may still hold its worker's saved conversation.
+        plan.tasks.iter().filter_map(|t| t.rt.last_call.as_ref()).for_each(|(_, sid)| crate::worker::forget_session(&cfg, sid));
+    }
 
     let archive = paths.dir.join("plans");
     std::fs::create_dir_all(&archive).with_context(|| format!("cannot create {}", archive.display()))?;

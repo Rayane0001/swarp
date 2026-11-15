@@ -1,9 +1,9 @@
 //! Per-task pipeline state machine: tests, implementation, gates, review, arbitration, and merge.
 
-use crate::config::Config;
+use crate::config::{Config, Provider};
 use crate::gates;
 use crate::git::{self, Merge};
-use crate::plan::{self, Kind, Plan, Status, Task};
+use crate::plan::{self, Difficulty, Kind, Plan, Status, Task};
 use crate::prompts;
 use crate::provider::Effort;
 use crate::quota::{self, QuotaView};
@@ -107,10 +107,8 @@ pub fn next_step(t: &Task, cfg: &Config) -> Step {
     }
 
     match t.rt.status {
-        Status::Todo => match t.kind {
-            Kind::Code => Step::WriteTests,
-            Kind::Mechanical => Step::Implement,
-        },
+        Status::Todo if t.kind == Kind::Code && t.difficulty == Difficulty::Hard => Step::WriteTests,
+        Status::Todo => Step::Implement,
         Status::Tests => Step::WriteTests,
         Status::Impl => Step::Implement,
         Status::Gates => Step::RunGates,
@@ -203,7 +201,16 @@ fn update_task(
             .iter_mut()
             .find(|t| t.id == task_id)
             .with_context(|| format!("unknown task {task_id}"))?;
+        let old = task.rt.last_call.clone();
         edit(task);
+        if matches!(task.rt.status, Status::Merged | Status::Blocked | Status::Skipped) {
+            task.rt.last_call = None;
+        }
+        if old != task.rt.last_call
+            && let Some((_, sid)) = old
+        {
+            crate::worker::forget_session(&ctx.cfg, &sid);
+        }
         plan::save(&ctx.paths, &plan)?;
     }
     state::journal(&ctx.paths, task_id, stage, result)?;
@@ -247,7 +254,6 @@ fn call_with_reroute(
     extra: Option<&str>,
     limit_hits: &mut HashMap<String, u32>,
 ) -> Result<Option<CallResult>> {
-    let prompt = prompts::prompt(role, task, extra);
     let tier = router::tier_for(role, task);
     let effort = effort_for(role, task);
     let avoid_family = match role {
@@ -269,6 +275,13 @@ fn call_with_reroute(
             return Ok(None);
         };
         let model_cfg = &ctx.cfg.models[pick.model];
+        let resume = task.rt.last_call.as_ref().filter(|(m, _)| {
+            role == Role::Implementer && extra.is_some() && model_cfg.provider == Provider::Agy && *m == model_cfg.id
+        });
+        let prompt = match resume {
+            Some(_) => prompts::followup(extra),
+            None => prompts::prompt(role, task, extra),
+        };
         let outcome = crate::worker::call(
             &ctx.cfg,
             &ctx.paths,
@@ -278,7 +291,7 @@ fn call_with_reroute(
             pick.model,
             effort,
             &prompt,
-            None,
+            resume.map(|(_, sid)| sid.as_str()),
             pick.degraded,
         );
         if outcome.limit_hit {
@@ -487,22 +500,17 @@ fn step_implement(
     let model_cfg = &ctx.cfg.models[call_res.model_idx];
     let model_id = model_cfg.id.clone();
     let family = model_cfg.family.clone();
-    let session = call_res.outcome.session;
+    let session = call_res.outcome.session.filter(|_| call_res.outcome.failed.is_none());
+    let owns_tests = task.rt.test_family.is_none();
 
     let record_call = |t: &mut Task| {
         t.rt.impl_family = Some(family);
-        if let Some(sid) = session {
-            t.rt.last_call = Some((model_id, sid));
-        }
+        t.rt.last_call = session.map(|sid| (model_id, sid));
     };
 
+    let fixed_tests = if owns_tests { None } else { Some(task.tests.iter().chain(&ctx.cfg.test_globs)) };
     let protected = compile_globs(
-        ctx.cfg
-            .protected_globs
-            .iter()
-            .chain(task.tests.iter())
-            .chain(ctx.cfg.test_globs.iter())
-            .map(String::as_str),
+        ctx.cfg.protected_globs.iter().chain(fixed_tests.into_iter().flatten()).map(String::as_str),
         false,
     )?;
     let reverted: Vec<String> = git::changed(wt, &call_base)?
@@ -562,6 +570,20 @@ fn step_implement(
             })?;
         }
         _ => {
+            let missing = match (owns_tests, task.kind) {
+                (true, Kind::Code) => tests_exist(wt, task, &git::changed(wt, &call_base)?),
+                _ => Vec::new(),
+            };
+            if !missing.is_empty() {
+                let reason = format!("missing test paths: {}", missing.join(", "));
+                return update_task(ctx, &task.id, "impl", &format!("fail: {reason}"), |t| {
+                    record_call(t);
+                    t.rt.status = Status::Impl;
+                    t.rt.attempts += 1;
+                    t.rt.feedback = Some(reason);
+                })
+                .map(|()| true);
+            }
             git::commit_all(wt, &format!("{}: impl", task.id))?;
             update_task(ctx, &task.id, "impl", "ok", |t| {
                 record_call(t);
@@ -600,6 +622,9 @@ fn step_review(
     task: &Task,
     limit_hits: &mut HashMap<String, u32>,
 ) -> Result<Option<TaskResult>> {
+    if task.difficulty != Difficulty::Hard {
+        return settle_review(ctx, wt, base_sha, task, None);
+    }
     let call_base = git::head(wt)?;
     let runs_dir = ctx.paths.dir.join("runs").join(&task.id);
     std::fs::create_dir_all(&runs_dir)
@@ -689,7 +714,11 @@ fn step_review(
         }
         return Ok(None);
     }
+    settle_review(ctx, wt, base_sha, task, Some(&summary))
+}
 
+/// Approves the task for merge, unless it changed protected or dependency files: those wait for approval.
+fn settle_review(ctx: &Ctx, wt: &Path, base_sha: &str, task: &Task, review: Option<&str>) -> Result<Option<TaskResult>> {
     let changed = git::changed(wt, base_sha)?;
     let protected_globs = compile_globs(
         ctx.cfg.protected_globs.iter().map(String::as_str),
@@ -717,7 +746,7 @@ fn step_review(
         None
     };
     if let Some(reason) = reason {
-        write_escalation(&ctx.paths, task, &reason, &changed, Some(&summary))?;
+        write_escalation(&ctx.paths, task, &reason, &changed, review)?;
         update_task(ctx, &task.id, "review", "needs_approval", |t| {
             t.rt.status = Status::NeedsApproval;
             t.rt.approved = false;
@@ -726,7 +755,7 @@ fn step_review(
         return Ok(Some(TaskResult::NeedsApproval));
     }
 
-    update_task(ctx, &task.id, "review", "ok", |t| {
+    update_task(ctx, &task.id, "review", if review.is_some() { "ok" } else { "not required" }, |t| {
         t.rt.status = Status::NeedsApproval;
         t.rt.approved = true;
         t.rt.feedback = None;

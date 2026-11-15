@@ -145,11 +145,14 @@ fn none_when_all_exhausted() {
 #[test]
 fn tier_for_table() {
     let mut t: Task = serde_json::from_value(common::task_json("T1", &[])).unwrap();
+    t.difficulty = Difficulty::Normal;
     assert_eq!(router::tier_for(Role::Arbiter, &t), 1);
     assert_eq!(router::tier_for(Role::TestAuthor, &t), 2);
     assert_eq!(router::tier_for(Role::Implementer, &t), 2);
     assert_eq!(router::tier_for(Role::Reviewer, &t), 2);
     t.rt.attempts = 1;
+    assert_eq!(router::tier_for(Role::Implementer, &t), 2);
+    t.rt.attempts = 2;
     assert_eq!(router::tier_for(Role::Implementer, &t), 1);
     assert_eq!(router::tier_for(Role::TestAuthor, &t), 2);
     t.rt.attempts = 0;

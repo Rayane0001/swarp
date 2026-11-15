@@ -30,7 +30,7 @@ pub fn task_json(id: &str, deps: &[&str]) -> serde_json::Value {
     serde_json::json!({
         "id": id, "title": format!("title {id}"), "goal": "g", "acceptance": ["a"],
         "verify": ["test -f done.txt"], "tests": ["tests/t.sh"], "depends_on": deps,
-        "kind": "code", "difficulty": "normal"
+        "kind": "code", "difficulty": "hard"
     })
 }
 
