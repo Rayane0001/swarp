@@ -598,7 +598,7 @@ fn step_implement(
 fn step_run_gates(ctx: &Ctx, wt: &Path, task: &Task) -> Result<()> {
     let gate_base = git::head(wt)?;
     let mut cmds = task.verify.clone();
-    cmds.extend(ctx.cfg.gates.iter().cloned());
+    cmds.extend(ctx.cfg.gates.iter().filter(|g| !task.verify.contains(g)).cloned());
     let res = gates::run(wt, &cmds, ctx.cfg.gate_timeout_s);
     revert_protected(ctx, wt, &gate_base)?;
     if res.ok {
