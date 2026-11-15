@@ -104,3 +104,13 @@ fn prompts_state_required_schema_fields() {
         assert!(ar.contains(key), "arbiter prompt missing {key}:\n{ar}");
     }
 }
+
+#[test]
+fn files_and_test_author_notes_reach_the_implementer() {
+    let mut t = task();
+    t.files = vec!["src/a.rs".into(), "src/b.rs".into()];
+    t.rt.notes = Some("n1".into());
+    let im = prompts::task_block(&t, Role::Implementer, None);
+    assert!(im.contains("Files: src/a.rs, src/b.rs") && im.contains("Test author notes: n1"));
+    assert!(!prompts::task_block(&t, Role::Reviewer, None).contains("notes"));
+}

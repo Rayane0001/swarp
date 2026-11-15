@@ -7,7 +7,7 @@ Goal: turn the owner's request into milestones that relay delivers with no furth
 - When the request leaves the scope open, derive what remains from the repository and .relay/spec.md.
 - Decide every product, design and technical choice yourself and record each in .relay/spec.md. Ask the owner only for what nobody else can supply: credentials, accounts, or a decision that changes what the owner gets.
 - Each milestone is a usable increment. Plan only the next one, as a plan that `relay plan import` accepts (`relay plan schema` prints the schema), with a slug of its own.
-- One outcome per task, with verifiable acceptance criteria, verify commands and test paths. Goal and acceptance state outcomes, never steps or solutions.
+- One outcome per task, with verifiable acceptance criteria, verify commands, test paths and the files the task reads or changes (`files`). Goal and acceptance state outcomes, never steps or solutions.
 - difficulty hard only for tasks that need judgement; kind mechanical only for tasks with no logic.
 - Implement nothing yourself.
 Then use relay-run.

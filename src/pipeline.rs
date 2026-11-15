@@ -455,7 +455,9 @@ fn step_write_tests(
     }
 
     git::commit_all(wt, &format!("{}: tests", task.id))?;
+    let notes = output.get("summary").and_then(|v| v.as_str()).map(str::to_string);
     update_task(ctx, &task.id, "tests", "ok", |t| {
+        t.rt.notes = notes;
         t.rt.status = Status::Impl;
         t.rt.test_family = Some(family);
         t.rt.feedback = None;

@@ -49,6 +49,8 @@ pub struct Runtime {
     pub impl_family: Option<String>,
     pub last_call: Option<(String, String)>,
     pub feedback: Option<String>,
+    /// Test author's summary, handed to the implementer.
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,9 @@ pub struct Task {
     pub verify: Vec<String>,
     #[serde(default)]
     pub tests: Vec<String>,
+    /// Paths the task reads or changes; workers start there instead of surveying the repository.
+    #[serde(default)]
+    pub files: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
@@ -287,6 +292,11 @@ pub fn schema() -> serde_json::Value {
                             "type": "array",
                             "minItems": 1,
                             "items": { "type": "string" }
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "default": []
                         },
                         "tests": {
                             "type": "array",

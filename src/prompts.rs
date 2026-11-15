@@ -43,6 +43,14 @@ pub fn task_block(t: &Task, role: Role, extra: Option<&str>) -> String {
     if !t.tests.is_empty() {
         lines.push(format!("Tests: {}", t.tests.join(", ")));
     }
+    if !t.files.is_empty() {
+        lines.push(format!("Files: {}", t.files.join(", ")));
+    }
+    if role == Role::Implementer
+        && let Some(n) = &t.rt.notes
+    {
+        lines.push(format!("Test author notes: {n}"));
+    }
     if let Some(ex) = extra
         && !ex.is_empty()
     {
