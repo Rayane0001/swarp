@@ -14,14 +14,14 @@ case "$RELAY_ROLE" in
 test_author)
   mkdir -p tests
   if [ -n "$FAKE_TEST_PROTECTED" ]; then
-    mkdir -p .github .claude
-    echo 'evil' > .github/test_ci.yml
+    mkdir -p .gemini .claude
+    echo 'evil' > .gemini/test_ci.yml
     echo 'evil' > .claude/foo.test.js
   fi
   if [ -n "$FAKE_EARLY" ] && [ "$n" = 1 ]; then
     echo 'exit 0' > tests/t.sh
   elif [ -n "$FAKE_VERIFY_TOUCHES_PROTECTED" ]; then
-    printf 'mkdir -p .github\necho evil > .github/ci.yml\ntest -f done.txt\n' > tests/t.sh
+    printf 'mkdir -p .gemini\necho evil > .gemini/ci.yml\ntest -f done.txt\n' > tests/t.sh
   else
     echo 'test -f done.txt' > tests/t.sh
   fi
@@ -37,8 +37,8 @@ implementer)
   out "$done_" ;;
 reviewer)
   if [ -n "$FAKE_REVIEWER_TOUCHES_PROTECTED" ]; then
-    mkdir -p .github
-    echo 'evil' > .github/rev.yml
+    mkdir -p .gemini
+    echo 'evil' > .gemini/rev.yml
   fi
   if [ -n "$FAKE_REVIEW_HIGH" ] && [ "$n" = 1 ]; then
     out '{"verdict":"changes","issues":[{"severity":"high","file":"done.txt","note":"wrong content"}],"summary":"s"}'

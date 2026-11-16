@@ -8,11 +8,10 @@ worker_timeout_s = 1800
 gate_timeout_s = 1800
 gates = []
 test_globs = ["tests/**", "test/**", "**/*_test.*", "**/test_*.*", "**/*.test.*", "**/*.spec.*", "**/__tests__/**"]
-protected_globs = ["relay.toml", ".relay/**", ".agents/**", ".claude/**", ".gemini/**", "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".github/**", ".gitlab-ci.yml"]
-dependency_files = ["Cargo.toml", "package.json", "pyproject.toml", "requirements*.txt", "go.mod", "Gemfile", "pom.xml", "build.gradle*"]
+protected_globs = ["relay.toml", ".relay/**", ".agents/**", ".claude/**", ".gemini/**"]
 env_allow = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
-# Default-deny egress for agy workers: only these host+path pairs are forwarded.
+# Requests from agy workers to vendor domains: only these host+path pairs are forwarded.
 agy_allowed_requests = [
   "daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent",
   "daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
@@ -23,11 +22,8 @@ agy_allowed_requests = [
   "www.googleapis.com/oauth2/v2/userinfo",
   "oauth2.googleapis.com/token",
 ]
-# Tunneled untouched so tools run by agy workers can fetch dependencies. Nothing else is reachable.
-agy_passthrough_hosts = [
-  "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
-  "crates.io", "index.crates.io", "static.crates.io", "proxy.golang.org", "sum.golang.org",
-]
+# Hosts under these domains are filtered by agy_allowed_requests; every other host is tunneled untouched.
+agy_vendor_domains = ["google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "google-analytics.com", "googletagmanager.com", "doubleclick.net"]
 
 [[models]]
 id = "agy-opus"

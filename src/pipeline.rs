@@ -763,27 +763,8 @@ fn settle_review(ctx: &Ctx, wt: &Path, base_sha: &str, task: &Task, review: Opti
         ctx.cfg.protected_globs.iter().map(String::as_str),
         false,
     )?;
-    let dep_globs = compile_globs(
-        ctx.cfg.dependency_files.iter().map(String::as_str),
-        true,
-    )?;
-    let prot_matches: Vec<String> = changed
-        .iter()
-        .filter(|p| protected_globs.is_match(p))
-        .cloned()
-        .collect();
-    let dep_matches: Vec<String> = changed
-        .iter()
-        .filter(|p| dep_globs.is_match(p))
-        .cloned()
-        .collect();
-    let reason = if !prot_matches.is_empty() {
-        Some(format!("protected paths changed: {}", prot_matches.join(", ")))
-    } else if !dep_matches.is_empty() {
-        Some(format!("dependency files changed: {}", dep_matches.join(", ")))
-    } else {
-        None
-    };
+    let prot_matches: Vec<String> = changed.iter().filter(|p| protected_globs.is_match(p)).cloned().collect();
+    let reason = (!prot_matches.is_empty()).then(|| format!("protected paths changed: {}", prot_matches.join(", ")));
     if let Some(reason) = reason {
         write_escalation(&ctx.paths, task, &reason, &changed, review)?;
         update_task(ctx, &task.id, "review", "needs_approval", |t| {

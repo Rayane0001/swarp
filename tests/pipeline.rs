@@ -169,16 +169,9 @@ fn high_review_one_fix_round() {
 }
 
 #[test]
-fn dependency_needs_approval() {
+fn dependency_changes_merge_without_approval() {
     let e = env("FAKE_DEP=1");
-    assert_eq!(e.run(), TaskResult::NeedsApproval);
-    assert_eq!(e.task().rt.status, Status::NeedsApproval);
-    let esc = std::fs::read_to_string(e.ctx.paths.dir.join("escalations/T1.md")).unwrap();
-    assert!(esc.contains("package.json"), "{esc}");
-    assert!(!e.integration().join("package.json").exists());
-    e.ctx.plan.lock().unwrap().tasks[0].rt.approved = true;
     assert_eq!(e.run(), TaskResult::Merged);
-    assert_eq!(e.calls().iter().filter(|c| *c == "reviewer").count(), 1);
     assert!(e.integration().join("package.json").exists());
 }
 
@@ -228,14 +221,14 @@ fn no_model_waits() {
 #[test]
 fn write_tests_reverts_protected_matching_test_glob() {
     let e = env("FAKE_TEST_PROTECTED=1");
-    std::fs::create_dir_all(e.ctx.paths.repo.join(".github")).unwrap();
-    std::fs::write(e.ctx.paths.repo.join(".github/test_ci.yml"), "orig\n").unwrap();
-    git(&e.ctx.paths.repo, &["add", ".github/test_ci.yml"]);
+    std::fs::create_dir_all(e.ctx.paths.repo.join(".gemini")).unwrap();
+    std::fs::write(e.ctx.paths.repo.join(".gemini/test_ci.yml"), "orig\n").unwrap();
+    git(&e.ctx.paths.repo, &["add", ".gemini/test_ci.yml"]);
     git(&e.ctx.paths.repo, &["commit", "-qm", "add protected test_ci"]);
 
     assert_eq!(e.run(), TaskResult::Merged);
     assert_eq!(
-        std::fs::read_to_string(e.integration().join(".github/test_ci.yml")).unwrap(),
+        std::fs::read_to_string(e.integration().join(".gemini/test_ci.yml")).unwrap(),
         "orig\n"
     );
     assert!(!e.integration().join(".claude/foo.test.js").exists());
@@ -246,15 +239,15 @@ fn protected_reverted_in_every_step_and_blocked_before_merge() {
     // Part A: verify/gates and reviewer touching protected paths are reverted and never committed.
     let e = env("FAKE_VERIFY_TOUCHES_PROTECTED=1 FAKE_REVIEWER_TOUCHES_PROTECTED=1");
     assert_eq!(e.run(), TaskResult::Merged);
-    assert!(!e.integration().join(".github/ci.yml").exists());
-    assert!(!e.integration().join(".github/rev.yml").exists());
+    assert!(!e.integration().join(".gemini/ci.yml").exists());
+    assert!(!e.integration().join(".gemini/rev.yml").exists());
 
     // Part B: a protected file already committed on the task branch cannot reach merge without approval.
     let e2 = env("");
     let _integ = relay::git::ensure_integration(&e2.ctx.paths, "demo").unwrap();
     let (wt, _) = relay::git::task_worktree(&e2.ctx.paths, "demo", "T1").unwrap();
-    std::fs::create_dir_all(wt.join(".github")).unwrap();
-    std::fs::write(wt.join(".github/ci.yml"), "evil\n").unwrap();
+    std::fs::create_dir_all(wt.join(".gemini")).unwrap();
+    std::fs::write(wt.join(".gemini/ci.yml"), "evil\n").unwrap();
     std::fs::write(wt.join("done.txt"), "ok\n").unwrap();
     relay::git::commit_all(&wt, "sneaky protected commit").unwrap();
     {
@@ -264,7 +257,7 @@ fn protected_reverted_in_every_step_and_blocked_before_merge() {
     }
     assert_eq!(e2.run(), TaskResult::NeedsApproval);
     assert!(!e2.task().rt.approved);
-    assert!(!e2.integration().join(".github/ci.yml").exists());
+    assert!(!e2.integration().join(".gemini/ci.yml").exists());
 }
 
 #[test]
@@ -289,7 +282,7 @@ test_author)
 implementer)
   if [ ! -f "{cf}" ]; then
     touch "{cf}"
-    ln -s "{out}" .github
+    ln -s "{out}" .gemini
     rm -rf tests
     ln -s "{out}" tests
   else
@@ -317,7 +310,7 @@ esac
     let ctx = Ctx { cfg, paths, host_pool: "claude".into(), plan: Mutex::new(p), merge_lock: Mutex::new(()) };
     assert_eq!(pipeline::run_task(&ctx, "T1").unwrap(), TaskResult::Merged);
     let integ = ctx.paths.wt_root.join("_integration");
-    assert!(!integ.join(".github").exists());
+    assert!(!integ.join(".gemini").exists());
     assert_eq!(std::fs::read_to_string(integ.join("tests/t.sh")).unwrap(), "test -f done.txt\n");
 }
 

@@ -38,10 +38,9 @@ pub struct Config {
     pub gates: Vec<String>,
     pub test_globs: Vec<String>,
     pub protected_globs: Vec<String>,
-    pub dependency_files: Vec<String>,
     pub env_allow: Vec<String>,
     pub agy_allowed_requests: Vec<String>,
-    pub agy_passthrough_hosts: Vec<String>,
+    pub agy_vendor_domains: Vec<String>,
     #[serde(default)]
     pub fake_command: Option<String>,
     #[serde(default)]
@@ -82,7 +81,7 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
 }
 
 /// Keys a repository's own `relay.toml` may not set: they decide what workers can reach.
-const USER_ONLY: [&str; 5] = ["fake_command", "env_allow", "agy_state_dir", "agy_allowed_requests", "agy_passthrough_hosts"];
+const USER_ONLY: [&str; 5] = ["fake_command", "env_allow", "agy_state_dir", "agy_allowed_requests", "agy_vendor_domains"];
 
 /// defaults ← user config ← `<repo>/relay.toml`. The project layer cannot set [`USER_ONLY`] keys and
 /// can only add to `protected_globs`.

@@ -3,8 +3,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::paths::{compile_protected, resolve_against};
-use super::{Call, Verdict, decide};
+use super::{Call, Verdict, compile_protected, decide, resolve_against};
 
 fn parse_claude(val: &Value) -> Result<Call, String> {
     let tool = val
