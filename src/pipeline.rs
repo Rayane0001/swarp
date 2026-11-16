@@ -595,24 +595,52 @@ fn step_implement(
     Ok(true)
 }
 
-fn step_run_gates(ctx: &Ctx, wt: &Path, task: &Task) -> Result<()> {
+/// True when the tests the worker wrote still pass with the code reverted to before the task.
+fn tests_prove_nothing(ctx: &Ctx, wt: &Path, base_sha: &str, task: &Task) -> Result<bool> {
+    let tests = compile_globs(task.tests.iter().chain(&ctx.cfg.test_globs).map(String::as_str), false)?;
+    let code: Vec<String> = git::changed(wt, base_sha)?.into_iter().filter(|p| !tests.is_match(p)).collect();
+    if code.is_empty() {
+        return Ok(false);
+    }
+    git::revert(wt, base_sha, &code)?;
+    let res = gates::run(wt, &task.verify, ctx.cfg.gate_timeout_s);
+    git::restore(wt)?;
+    Ok(res.ok)
+}
+
+fn step_run_gates(ctx: &Ctx, wt: &Path, base_sha: &str, task: &Task) -> Result<()> {
     let gate_base = git::head(wt)?;
     let mut cmds = task.verify.clone();
     cmds.extend(ctx.cfg.gates.iter().filter(|g| !task.verify.contains(g)).cloned());
     let res = gates::run(wt, &cmds, ctx.cfg.gate_timeout_s);
     revert_protected(ctx, wt, &gate_base)?;
-    if res.ok {
-        update_task(ctx, &task.id, "gates", "ok", |t| {
-            t.rt.status = Status::Review;
-            t.rt.feedback = None;
-        })
-    } else {
-        update_task(ctx, &task.id, "gates", "fail", |t| {
+    if !res.ok {
+        return update_task(ctx, &task.id, "gates", "fail", |t| {
             t.rt.status = Status::Impl;
             t.rt.attempts += 1;
             t.rt.feedback = Some(res.excerpt);
-        })
+        });
     }
+    let checkable = task.rt.test_family.is_none()
+        && !task.rt.proof_checked
+        && task.kind == Kind::Code
+        && !task.tests.is_empty()
+        && !task.verify.is_empty();
+    if checkable && tests_prove_nothing(ctx, wt, base_sha, task)? {
+        let reason = "your tests also pass on the code from before your change, so they prove nothing about it: \
+            write tests that fail on that code and pass on yours";
+        return update_task(ctx, &task.id, "gates", "fail: tests prove nothing", |t| {
+            t.rt.status = Status::Impl;
+            t.rt.attempts += 1;
+            t.rt.proof_checked = true;
+            t.rt.feedback = Some(reason.to_string());
+        });
+    }
+    update_task(ctx, &task.id, "gates", "ok", |t| {
+        t.rt.status = Status::Review;
+        t.rt.proof_checked = true;
+        t.rt.feedback = None;
+    })
 }
 
 fn step_review(
@@ -954,7 +982,7 @@ pub fn run_task(ctx: &Ctx, task_id: &str) -> Result<TaskResult> {
                     return Ok(TaskResult::Waiting);
                 }
             }
-            Step::RunGates => step_run_gates(ctx, &wt, &task)?,
+            Step::RunGates => step_run_gates(ctx, &wt, &base_sha, &task)?,
             Step::Review => {
                 if let Some(res) = step_review(ctx, &wt, &base_sha, &task, &mut limit_hits)? {
                     return Ok(res);

@@ -517,6 +517,15 @@ esac
 }
 
 #[test]
+fn tests_that_pass_without_the_code_send_the_task_back() {
+    let e = env_with("FAKE_OWN_TESTS=1 FAKE_WEAK_TESTS=1", vec![model("a", "m1", "f", "p1")], |_, t| t.difficulty = Difficulty::Normal);
+    assert_eq!(e.run(), TaskResult::Merged);
+    assert_eq!(e.calls(), ["implementer", "implementer", "implementer"]);
+    assert!(e.prompt("implementer", 3).contains("prove nothing"));
+    assert!(std::fs::read_to_string(e.integration().join("tests/t.sh")).unwrap().contains("done.txt"));
+}
+
+#[test]
 fn normal_task_is_one_worker_that_owns_the_tests_then_gates() {
     let e = env_with("FAKE_OWN_TESTS=1", vec![model("a", "m1", "f", "p1")], |_, t| t.difficulty = Difficulty::Normal);
     assert_eq!(e.run(), TaskResult::Merged);

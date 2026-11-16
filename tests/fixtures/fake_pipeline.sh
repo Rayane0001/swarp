@@ -30,6 +30,7 @@ implementer)
   if [ -n "$FAKE_DISPUTE" ] && [ "$n" = 1 ]; then out '{"status":"test_disputed","summary":"t.sh is wrong","files_changed":[]}'; fi
   if [ -n "$FAKE_EDIT_TEST" ] && [ "$n" = 1 ]; then echo 'exit 0' > tests/t.sh; fi
   if [ -n "$FAKE_OWN_TESTS" ] && [ "$n" -ge 2 ]; then mkdir -p tests; echo 'test -f done.txt' > tests/t.sh; fi
+  if [ -n "$FAKE_WEAK_TESTS" ] && [ "$n" = 2 ]; then echo 'exit 0' > tests/t.sh; fi
   if [ -n "$FAKE_DEP" ]; then echo '{}' > package.json; fi
   if [ -z "$FAKE_NEVER" ]; then echo ok > done.txt; fi
   out "$done_" ;;

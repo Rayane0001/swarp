@@ -45,6 +45,8 @@ pub struct Runtime {
     pub review_rounds: u32,
     pub arbiter_used: bool,
     pub approved: bool,
+    /// The worker's own tests were already checked against the code from before the task.
+    pub proof_checked: bool,
     pub test_family: Option<String>,
     pub impl_family: Option<String>,
     pub last_call: Option<(String, String)>,

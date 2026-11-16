@@ -250,6 +250,13 @@ pub fn revert(dir: &Path, base: &str, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Drops every uncommitted change, tracked or not, back to HEAD.
+pub fn restore(dir: &Path) -> Result<()> {
+    git_ok(dir, ["reset", "--hard", "-q", "HEAD"])?;
+    git_ok(dir, ["clean", "-fdq"])?;
+    Ok(())
+}
+
 /// Stages all changes and commits them; returns `false` if there was nothing to commit.
 pub fn commit_all(dir: &Path, msg: &str) -> Result<bool> {
     git_ok(dir, ["add", "-A"])?;
