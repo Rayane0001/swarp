@@ -375,13 +375,23 @@ fn check_answers_ok_or_the_first_failure_briefly() {
         60,
     )
     .unwrap();
-    let out = std::process::Command::new(bin.join("check")).current_dir(&work).output().unwrap();
+    let out = run_check(&bin, &work);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success());
     assert!(text.contains("boom") && !text.contains("never"), "{text}");
     assert!(!text.to_lowercase().contains("relay"), "{text}");
     let bin = relay::check::install(std::path::Path::new(env!("CARGO_BIN_EXE_relay")), &tmp.path().join("bin2"), &["true".into()], 60).unwrap();
-    let out = std::process::Command::new(bin.join("check")).current_dir(&work).output().unwrap();
+    let out = run_check(&bin, &work);
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
+/// Runs `check`, retrying while another test's fork still holds the freshly written binary open.
+fn run_check(bin: &std::path::Path, work: &std::path::Path) -> std::process::Output {
+    loop {
+        match std::process::Command::new(bin.join("check")).current_dir(work).output() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            r => return r.unwrap(),
+        }
+    }
 }
