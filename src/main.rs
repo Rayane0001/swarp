@@ -104,6 +104,9 @@ enum Edge {
 }
 
 fn main() -> ExitCode {
+    if let Some(exe) = relay::check::invoked() {
+        return relay::check::run(&exe);
+    }
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Init => run_init(),

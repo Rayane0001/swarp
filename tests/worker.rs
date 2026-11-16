@@ -362,3 +362,26 @@ fn agy_agents_include_finish_tool() {
 fn mitm_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share/relay/mitm")
 }
+
+#[test]
+fn check_answers_ok_or_the_first_failure_briefly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let bin = relay::check::install(
+        std::path::Path::new(env!("CARGO_BIN_EXE_relay")),
+        &tmp.path().join("bin"),
+        &["echo fine".into(), "echo boom >&2; exit 3".into(), "echo never".into()],
+        60,
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin.join("check")).current_dir(&work).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(text.contains("boom") && !text.contains("never"), "{text}");
+    assert!(!text.to_lowercase().contains("relay"), "{text}");
+    let bin = relay::check::install(std::path::Path::new(env!("CARGO_BIN_EXE_relay")), &tmp.path().join("bin2"), &["true".into()], 60).unwrap();
+    let out = std::process::Command::new(bin.join("check")).current_dir(&work).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}

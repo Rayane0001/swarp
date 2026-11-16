@@ -24,6 +24,7 @@ fn tool(name: &str, path: &str) -> Verdict {
 fn command_table() {
     let rows: &[(&str, bool)] = &[
         ("cargo test", true),
+        ("check", true),
         ("git -C . diff", true),
         ("git commit -m x", true),
         ("ls \"a & b\"", true),

@@ -512,6 +512,19 @@ pub fn call_with_guard(
                                 }
                             }
                         }
+                        if role == Role::Implementer {
+                            let mut cmds = task.verify.clone();
+                            cmds.extend(cfg.gates.iter().filter(|g| !task.verify.contains(g)).cloned());
+                            let src = std::env::current_exe().unwrap_or_default();
+                            if let Ok(bin) = crate::check::install(&src, &iso.path().join("bin"), &cmds, cfg.gate_timeout_s) {
+                                let path = cmd
+                                    .get_envs()
+                                    .find(|(k, _)| *k == "PATH")
+                                    .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                                    .unwrap_or_default();
+                                cmd.env("PATH", format!("{}:{path}", bin.display()));
+                            }
+                        }
                         cmd.env("XDG_CONFIG_HOME", iso.path().join("config"));
                         cmd.env("XDG_CACHE_HOME", iso.path().join("cache"));
                         cmd.env("XDG_DATA_HOME", iso.path().join("data"));
