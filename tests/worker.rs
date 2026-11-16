@@ -395,3 +395,14 @@ fn run_check(bin: &std::path::Path, work: &std::path::Path) -> std::process::Out
         }
     }
 }
+
+#[test]
+fn a_resumed_call_is_recorded_as_what_it_added() {
+    let mut e = env("");
+    call(&e, Role::Implementer);
+    e.cfg.fake_command = e.cfg.fake_command.map(|c| format!("FAKE_IN=25 {c}"));
+    worker::call(&e.cfg, &e.p, &e.p.repo, &e.task, Role::Implementer, 0, Effort::High, "MORE", Some("fake-1"), false);
+    let l = ledger(&e);
+    assert_eq!((l[0]["input_tokens"].as_u64(), l[1]["input_tokens"].as_u64()), (Some(10), Some(15)));
+    assert_eq!(l[1]["output_tokens"], 0);
+}

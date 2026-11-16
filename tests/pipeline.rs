@@ -127,8 +127,7 @@ fn mechanical_skips_tests() {
 fn implementer_edits_test_reverted() {
     let e = env("FAKE_EDIT_TEST=1");
     assert_eq!(e.run(), TaskResult::Merged);
-    assert_eq!(e.calls(), ["test_author", "implementer", "implementer", "reviewer"]);
-    assert!(e.prompt("implementer", 2).contains("edited protected paths: tests/t.sh"));
+    assert_eq!(e.calls(), ["test_author", "implementer", "reviewer"], "undone edits cost no retry when the gates pass");
     assert_eq!(std::fs::read_to_string(e.integration().join("tests/t.sh")).unwrap(), "test -f done.txt\n");
 }
 

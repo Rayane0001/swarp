@@ -524,17 +524,13 @@ fn step_implement(
         .into_iter()
         .filter(|p| protected.is_match(p))
         .collect();
-    if !reverted.is_empty() {
+    // Undo the edits and let the gates judge what remains: a retry is spent only if they fail.
+    let undone = if reverted.is_empty() {
+        None
+    } else {
         git::revert(wt, &call_base, &reverted)?;
-        let reason = format!("edited protected paths: {}", reverted.join(", "));
-        update_task(ctx, &task.id, "impl", &format!("fail: {reason}"), |t| {
-            record_call(t);
-            t.rt.status = Status::Impl;
-            t.rt.attempts += 1;
-            t.rt.feedback = Some(reason);
-        })?;
-        return Ok(true);
-    }
+        Some(format!("Your edits to these fixed paths were undone: {}.", reverted.join(", ")))
+    };
 
     if let Some(reason) = call_res.outcome.failed {
         update_task(ctx, &task.id, "impl", &format!("fail: {reason}"), |t| {
@@ -603,7 +599,7 @@ fn step_implement(
                 record_call(t);
                 t.rt.learned = learned;
                 t.rt.status = Status::Gates;
-                t.rt.feedback = None;
+                t.rt.feedback = undone;
             })?;
         }
     }
@@ -633,7 +629,7 @@ fn step_run_gates(ctx: &Ctx, wt: &Path, base_sha: &str, task: &Task) -> Result<(
         return update_task(ctx, &task.id, "gates", "fail", |t| {
             t.rt.status = Status::Impl;
             t.rt.attempts += 1;
-            t.rt.feedback = Some(res.excerpt);
+            t.rt.feedback = Some([t.rt.feedback.take().unwrap_or_default(), res.excerpt].join("\n").trim().to_string());
         });
     }
     let checkable = task.rt.test_family.is_none()

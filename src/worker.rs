@@ -225,7 +225,20 @@ fn append_ledger(
     limit_hit: bool,
     failed: Option<&str>,
     degraded: bool,
+    resumed: bool,
 ) {
+    // A resumed conversation reports its running totals: record only what this call added.
+    let before = |key: &str| -> u64 {
+        let Some(sid) = parsed.session.as_deref().filter(|_| resumed) else { return 0 };
+        std::fs::read_to_string(p.dir.join("ledger.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["session"] == sid)
+            .filter_map(|v| v[key].as_u64())
+            .sum()
+    };
+    let added = |key: &str, total: u64| total.saturating_sub(before(key));
     let entry = json!({
         "ts": state::rfc3339(state::now()),
         "task": task.id,
@@ -235,9 +248,10 @@ fn append_ledger(
         "effort": effort.as_str(),
         "tier": model_cfg.tier,
         "attempt": task.rt.attempts,
-        "input_tokens": parsed.input_tokens,
-        "output_tokens": parsed.output_tokens,
-        "cache_read_tokens": parsed.cache_read_tokens,
+        "session": parsed.session,
+        "input_tokens": added("input_tokens", parsed.input_tokens),
+        "output_tokens": added("output_tokens", parsed.output_tokens),
+        "cache_read_tokens": added("cache_read_tokens", parsed.cache_read_tokens),
         "cost_usd": parsed.cost_usd,
         "duration_s": duration_s,
         "limit_hit": limit_hit,
@@ -629,6 +643,7 @@ pub fn call_with_guard(
         limit_hit,
         failed.as_deref(),
         degraded,
+        resume.is_some(),
     );
 
     Outcome {

@@ -13,4 +13,4 @@ case "$RELAY_ROLE" in
   *) out='{"status":"done","summary":"ok","files_changed":[]}' ;;
 esac
 [ -n "$FAKE_BAD" ] && out='{"status":"nope"}'
-printf '{"conversation_id":"fake-1","status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":2}}\n' "$out"
+printf '{"conversation_id":"fake-1","status":"SUCCESS","structured_output":%s,"usage":{"input_tokens":%s,"output_tokens":5,"cache_read_tokens":2}}\n' "$out" "${FAKE_IN:-10}"
