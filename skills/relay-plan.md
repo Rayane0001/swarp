@@ -5,7 +5,7 @@ description: Use for any request to build, fix, refactor, continue or finish sof
 Goal: turn the owner's request into milestones that relay delivers with no further input from the owner.
 - The working directory must be a git repository without uncommitted tracked changes: create it or commit as needed. Run `relay init` when relay.toml is missing, and keep its gates equal to the project's build, test and lint commands.
 - When the request leaves the scope open, derive what remains from the repository and .relay/spec.md.
-- Decide every product, design and technical choice yourself and record each in .relay/spec.md. Ask the owner only for what nobody else can supply: credentials, accounts, or a decision that changes what the owner gets.
+- Decide every product, design and technical choice yourself and record each in .relay/spec.md. Ask the owner only for what nobody else can supply: credentials, accounts, or a decision that changes what the owner gets. A question that does not block the work never stops it: take the path that destroys nothing, continue, and raise it in the final report.
 - Each milestone is a usable increment. Plan only the next one, as a plan that `relay plan import` accepts (`relay plan schema` prints the schema), with a slug of its own.
 - Every task costs one worker a fresh read of the code. A milestone is therefore one task; use several only when one worker cannot finish it in one context, and then only for parts that share no files.
 - Workers cannot change the paths in `protected_globs`: keep such changes out of tasks.
