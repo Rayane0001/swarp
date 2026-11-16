@@ -33,6 +33,7 @@ implementer)
   if [ -n "$FAKE_WEAK_TESTS" ] && [ "$n" = 2 ]; then echo 'exit 0' > tests/t.sh; fi
   if [ -n "$FAKE_DEP" ]; then echo '{}' > package.json; fi
   if [ -z "$FAKE_NEVER" ]; then echo ok > done.txt; fi
+  if [ -n "$FAKE_NOTES" ]; then out '{"status":"done","summary":"s","files_changed":[],"notes":[{"path":"done.txt","note":"holds the marker"}]}'; fi
   out "$done_" ;;
 reviewer)
   if [ -n "$FAKE_REVIEWER_TOUCHES_PROTECTED" ]; then

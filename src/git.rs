@@ -388,6 +388,11 @@ pub fn head(dir: &Path) -> Result<String> {
     Ok(out.trim().to_string())
 }
 
+/// The blob hash `path` has at HEAD in `dir`, if it exists there.
+pub fn blob(dir: &Path, path: &str) -> Option<String> {
+    git_ok(dir, ["rev-parse", "--verify", "-q", &format!("HEAD:{path}")]).ok().map(|s| s.trim().to_string())
+}
+
 /// Merges `rev` into `dir`, leaving any conflict in the working tree, and returns the conflicted paths.
 pub fn merge_keeping_conflicts(dir: &Path, rev: &str) -> Result<Vec<String>> {
     git_raw_with_env(dir, ["merge", "--no-ff", "--no-edit", rev], &NEUTRAL_GIT_ENV)?;

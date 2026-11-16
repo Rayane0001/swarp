@@ -526,6 +526,19 @@ fn tests_that_pass_without_the_code_send_the_task_back() {
 }
 
 #[test]
+fn notes_from_a_merged_task_last_while_their_file_is_unchanged() {
+    let e = env_with("FAKE_OWN_TESTS=1 FAKE_NOTES=1", vec![model("a", "m1", "f", "p1")], |_, t| t.difficulty = Difficulty::Normal);
+    assert_eq!(e.run(), TaskResult::Merged);
+    let files = ["done.txt".to_string()];
+    let tree = e.integration();
+    assert!(relay::notes::known(&e.ctx.paths, &tree, &files).contains("done.txt: holds the marker"));
+    assert!(relay::notes::known(&e.ctx.paths, &tree, &["other".to_string()]).is_empty());
+    std::fs::write(tree.join("done.txt"), "changed\n").unwrap();
+    relay::git::commit_all(&tree, "edit").unwrap();
+    assert!(relay::notes::known(&e.ctx.paths, &tree, &files).is_empty());
+}
+
+#[test]
 fn normal_task_is_one_worker_that_owns_the_tests_then_gates() {
     let e = env_with("FAKE_OWN_TESTS=1", vec![model("a", "m1", "f", "p1")], |_, t| t.difficulty = Difficulty::Normal);
     assert_eq!(e.run(), TaskResult::Merged);

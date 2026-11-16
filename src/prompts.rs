@@ -8,7 +8,7 @@ const IMPLEMENTER_PREAMBLE: &str = include_str!("../prompts/implementer.md");
 const REVIEWER_PREAMBLE: &str = include_str!("../prompts/reviewer.md");
 const ARBITER_PREAMBLE: &str = include_str!("../prompts/arbiter.md");
 
-const TEST_IMPL_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["status","summary","files_changed"],"properties":{"status":{"type":"string","enum":["done","blocked","test_disputed"]},"summary":{"type":"string"},"files_changed":{"type":"array","items":{"type":"string"}}}}"#;
+const TEST_IMPL_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["status","summary","files_changed"],"properties":{"status":{"type":"string","enum":["done","blocked","test_disputed"]},"summary":{"type":"string"},"files_changed":{"type":"array","items":{"type":"string"}},"notes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","note"],"properties":{"path":{"type":"string"},"note":{"type":"string"}}}}}}"#;
 
 const REVIEWER_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["verdict","issues","summary"],"properties":{"verdict":{"type":"string","enum":["approve","changes"]},"issues":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["severity","file","note"],"properties":{"severity":{"type":"string","enum":["high","low"]},"file":{"type":"string"},"note":{"type":"string"}}}},"summary":{"type":"string"}}}"#;
 
@@ -71,6 +71,11 @@ pub fn task_block(t: &Task, role: Role, extra: Option<&str>) -> String {
 /// Builds the full prompt as `<preamble>\n\n<task_block>`.
 pub fn prompt(role: Role, t: &Task, extra: Option<&str>) -> String {
     format!("{}\n\n{}", preamble(role), task_block(t, role, extra))
+}
+
+/// What earlier work learned about the task's files, as a prompt section; empty when nothing applies.
+pub fn known_block(known: &str) -> String {
+    if known.is_empty() { String::new() } else { format!("\n\nKnown about these files:\n{}", known.trim_end()) }
 }
 
 /// Prompt for a worker resumed in its own conversation: the task is already known.

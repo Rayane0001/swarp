@@ -280,7 +280,14 @@ fn call_with_reroute(
         });
         let prompt = match resume {
             Some(_) => prompts::followup(extra),
-            None => prompts::prompt(role, task, extra),
+            None => {
+                let known = if role == Role::Implementer {
+                    prompts::known_block(&crate::notes::known(&ctx.paths, wt, &task.files))
+                } else {
+                    String::new()
+                };
+                prompts::prompt(role, task, extra) + &known
+            }
         };
         let outcome = crate::worker::call(
             &ctx.cfg,
@@ -584,9 +591,17 @@ fn step_implement(
                 })
                 .map(|()| true);
             }
+            let learned: Vec<(String, String)> = output
+                .get("notes")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|n| Some((n.get("path")?.as_str()?.to_string(), n.get("note")?.as_str()?.to_string())))
+                .collect();
             git::commit_all(wt, &format!("{}: impl", task.id))?;
             update_task(ctx, &task.id, "impl", "ok", |t| {
                 record_call(t);
+                t.rt.learned = learned;
                 t.rt.status = Status::Gates;
                 t.rt.feedback = None;
             })?;
@@ -881,6 +896,7 @@ fn step_merge(
         let _guard = ctx.merge_lock.lock().unwrap();
         match git::merge(integration, &branch, &merge_msg)? {
             Merge::Done => {
+                crate::notes::record(&ctx.paths, integration, &task.rt.learned)?;
                 git::remove_worktree(&ctx.paths, &task.id)?;
                 None
             }

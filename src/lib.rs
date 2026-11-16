@@ -4,6 +4,7 @@ pub mod git;
 pub mod guard;
 pub mod host;
 pub mod pipeline;
+pub mod notes;
 pub mod plan;
 pub mod prompts;
 pub mod proxy;

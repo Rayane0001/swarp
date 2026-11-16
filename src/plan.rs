@@ -53,6 +53,8 @@ pub struct Runtime {
     pub feedback: Option<String>,
     /// Test author's summary, handed to the implementer.
     pub notes: Option<String>,
+    /// What the worker learned about files, stored in the project notes when the task merges.
+    pub learned: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
