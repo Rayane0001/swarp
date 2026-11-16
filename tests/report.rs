@@ -33,13 +33,14 @@ fn status_format() {
     let mut v = plan_json(vec![task_json("T1", &[]), task_json("T2", &[]), task_json("T3", &[]), task_json("T4", &[]), task_json("T5", &["T6"]), task_json("T6", &[])]);
     v["tasks"][0]["rt"] = serde_json::json!({"status": "merged"});
     v["tasks"][1]["rt"] = serde_json::json!({"status": "blocked", "feedback": "gates failed\nmore detail"});
-    v["tasks"][2]["rt"] = serde_json::json!({"status": "impl"});
+    v["tasks"][2]["rt"] = serde_json::json!({"status": "impl", "attempts": 1, "feedback": "$ npm test (exit 1)\nboom"});
     v["tasks"][3]["rt"] = serde_json::json!({"status": "needs_approval", "feedback": "new dependency: package.json"});
     v["tasks"][5]["rt"] = serde_json::json!({"status": "skipped"});
     std::fs::write(p.dir.join("plan.json"), v.to_string()).unwrap();
     write(&p, "ledger.jsonl", &[
         serde_json::json!({"task": "T1", "role": "reviewer", "model_id": "a", "degraded": true, "attempt": 0, "input_tokens": 1, "output_tokens": 1, "failed": null, "limit_hit": false}),
         serde_json::json!({"task": "T1", "role": "implementer", "model_id": "a", "degraded": false, "attempt": 0, "input_tokens": 1, "output_tokens": 1, "failed": null, "limit_hit": false}),
+        serde_json::json!({"task": "T3", "role": "implementer", "model_id": "a", "degraded": false, "attempt": 0, "input_tokens": 70, "output_tokens": 9, "failed": null, "limit_hit": false}),
     ]);
     write(&p, "runs.jsonl", &[serde_json::json!({"ts": 1, "event": "start", "host": "claude", "merged": 0, "windows": []})]);
     let s = report::status(&p, &view(&[("p1", Some(0.5)), ("claude", Some(0.8)), ("z", None)]));
@@ -50,7 +51,8 @@ fn status_format() {
     assert!(lines.iter().any(|l| l.starts_with("T5 unreachable") && l.contains("T6")), "{s}");
     assert!(lines.contains(&"quota  claude 80%  p1 50%  z ? (host claude)"), "{s}");
     assert!(lines.contains(&"degraded independence: 1 calls"), "{s}");
-    assert!(lines.len() <= 6 + 3, "{s}");
+    assert!(lines.contains(&"T3 impl: 1 calls, 1 retries, 70 in / 9 out  last: $ npm test (exit 1)"), "{s}");
+    assert!(lines.len() <= 6 + 4, "{s}");
 }
 
 fn win(left: f64, resets_at: i64) -> serde_json::Value {

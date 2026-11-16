@@ -151,6 +151,19 @@ pub fn status(p: &Paths, q: &QuotaView) -> String {
             ));
 
             for task in &plan.tasks {
+                if matches!(task.rt.status, Status::Tests | Status::Impl | Status::Gates | Status::Review) {
+                    let rows = ledger.iter().filter(|v| v["task"] == task.id.as_str());
+                    let (calls, tin, tout) = rows.fold((0, 0, 0), |(c, i, o), v| {
+                        (c + 1, i + v["input_tokens"].as_u64().unwrap_or(0), o + v["output_tokens"].as_u64().unwrap_or(0))
+                    });
+                    let last = task.rt.feedback.as_deref().map(|f| format!("  last: {}", first_line(Some(f)))).unwrap_or_default();
+                    lines.push(format!(
+                        "{} {}: {calls} calls, {} retries, {tin} in / {tout} out{last}",
+                        task.id,
+                        status_label(task.rt.status),
+                        task.rt.attempts
+                    ));
+                }
                 if matches!(task.rt.status, Status::Blocked | Status::NeedsApproval) {
                     let reason = first_line(task.rt.feedback.as_deref());
                     lines.push(format!(
