@@ -25,15 +25,3 @@ pub fn repo(root: &Path) -> PathBuf {
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_relay")
 }
-
-pub fn task_json(id: &str, deps: &[&str]) -> serde_json::Value {
-    serde_json::json!({
-        "id": id, "title": format!("title {id}"), "goal": "g", "acceptance": ["a"],
-        "verify": ["test -f done.txt"], "tests": ["tests/t.sh"], "depends_on": deps,
-        "kind": "code", "difficulty": "hard"
-    })
-}
-
-pub fn plan_json(tasks: Vec<serde_json::Value>) -> serde_json::Value {
-    serde_json::json!({ "slug": "demo", "tasks": tasks })
-}

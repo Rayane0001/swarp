@@ -1,8 +1,6 @@
-//! `.relay/` state paths, exclusive run lock, journal append, and UTC timestamp helpers.
+//! Repository paths (`.relay/` holds the ledger and kept sessions), git exclude, and UTC timestamp helpers.
 
 use anyhow::{Context, Result, bail};
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,88 +8,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct Paths {
     pub repo: PathBuf,
     pub dir: PathBuf,
-    pub wt_root: PathBuf,
 }
 
-#[allow(dead_code)]
-pub struct RunLock(File);
-
+/// Locates the repository containing `start` and its `.relay/` directory, kept out of git.
 pub fn paths(start: &Path) -> Result<Paths> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(start)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    let out = match out {
-        Ok(o) if o.status.success() => o,
+    let out = Command::new("git").arg("-C").arg(start).args(["rev-parse", "--show-toplevel"]).output();
+    let top = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
         _ => bail!("not a git repository"),
     };
-    let top = String::from_utf8_lossy(&out.stdout);
-    let top = top.trim_end_matches(['\r', '\n']);
-    if top.is_empty() {
-        bail!("not a git repository");
-    }
-    let repo = Path::new(top)
-        .canonicalize()
-        .with_context(|| format!("cannot canonicalize repository path {top}"))?;
-    let parent = repo.parent().context("repository has no parent directory")?;
-    let name = repo.file_name().context("repository has no directory name")?;
+    let repo = Path::new(&top).canonicalize().with_context(|| format!("cannot canonicalize {top}"))?;
     let dir = repo.join(".relay");
     if let Ok(m) = std::fs::symlink_metadata(&dir)
         && !m.is_dir()
     {
         bail!("{} must be a directory, not a symlink or file", dir.display());
     }
-    let wt_root = parent.join(".worktrees").join(name);
-    Ok(Paths { repo, dir, wt_root })
+    Ok(Paths { repo, dir })
 }
 
-/// Stable FNV-1a 64-bit hex digest used for keying per-worktree guard metadata without exposing worktree paths.
-pub fn guard_key(path: &Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in canonical.to_string_lossy().as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
-}
-
-pub fn lock(p: &Paths) -> Result<RunLock> {
-    std::fs::create_dir_all(&p.dir)
-        .with_context(|| format!("cannot create {}", p.dir.display()))?;
-    let lock_path = p.dir.join("run.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .with_context(|| format!("cannot open {}", lock_path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(RunLock(file)),
-        Err(TryLockError::WouldBlock) => bail!("another relay run is active"),
-        Err(TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("cannot lock {}", lock_path.display()))
-        }
-    }
-}
-
-pub fn journal(p: &Paths, task: &str, stage: &str, result: &str) -> Result<()> {
-    std::fs::create_dir_all(&p.dir)
-        .with_context(|| format!("cannot create {}", p.dir.display()))?;
-    let path = p.dir.join("journal.md");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    writeln!(file, "{} | {task} | {stage} | {result}", rfc3339(now()))
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    Ok(())
-}
-
-/// Adds `pattern` to the repository's common `info/exclude` file if not already present.
 pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
     let out = Command::new("git")
         .arg("-C")
@@ -152,17 +87,7 @@ pub fn rfc3339(ts: i64) -> String {
     let minute = (secs_of_day % 3600) / 60;
     let second = secs_of_day % 60;
 
-    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
+    let (year, m, d) = civil_from_days(days);
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
@@ -239,16 +164,31 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
         sign * (oh * 3600 + om * 60)
     };
 
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as i64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = days_from_civil(year, month as i64, day as i64);
 
     let clamped_sec = second.min(59);
     Some(days * 86_400 + hour * 3600 + minute * 60 + clamped_sec - offset_secs)
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil algorithms).
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 #[cfg(test)]

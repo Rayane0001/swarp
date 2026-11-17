@@ -94,11 +94,9 @@ fn stale_cache_unknown() {
 }
 
 #[test]
-fn read_all_from_caches_with_pauses() {
+fn read_all_from_caches() {
     let _g = ENV.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
-    let r = common::repo(tmp.path());
-    let p = relay::state::paths(&r).unwrap();
     let cache = tmp.path().join("cache");
     std::fs::create_dir_all(cache.join("relay")).unwrap();
     std::fs::write(cache.join("relay/agy-usage.json"), AGY).unwrap();
@@ -107,14 +105,10 @@ fn read_all_from_caches_with_pauses() {
     std::fs::write(cache.join("relay/claude-usage.json"), c.to_string()).unwrap();
     unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
     let cfg: relay::config::Config = toml::from_str(relay::config::DEFAULTS).unwrap();
-    quota::pause(&p, "Gemini 4 Argon", now + 600).unwrap();
-    quota::pause(&p, "Gemini Models", now - 10).unwrap();
-    let q = quota::read_all(&cfg, &p);
+    let q = quota::read_all(&cfg);
     assert!(matches!(q["claude"].source, Source::Vendor));
     assert!((win(&q["claude"].windows, "5h").left.unwrap() - 0.62).abs() < 1e-9);
     assert!(matches!(q["Gemini Models"].source, Source::Vendor));
-    assert_eq!(q["Gemini 4 Argon"].paused_until, Some(now + 600));
-    assert_eq!(q["Gemini Models"].paused_until, None);
     let text = quota::format_view(&q);
     assert_eq!(text.lines().count(), 4, "{text}");
     let line = text.lines().find(|l| l.starts_with("claude")).unwrap();
@@ -124,6 +118,6 @@ fn read_all_from_caches_with_pauses() {
 #[test]
 fn unknown_pool_formats() {
     let mut q = quota::QuotaView::new();
-    q.insert("x".into(), quota::PoolQuota { windows: vec![], source: Source::Unknown, paused_until: None });
+    q.insert("x".into(), quota::PoolQuota { windows: vec![], source: Source::Unknown });
     assert_eq!(quota::format_view(&q).trim(), "x  [unknown]");
 }

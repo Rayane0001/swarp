@@ -20,8 +20,6 @@ pub struct ModelCfg {
     pub provider: Provider,
     /// May contain `{effort}`, replaced by `medium` or `high`.
     pub model: String,
-    pub tier: u8,
-    pub family: String,
     pub pool: String,
 }
 
@@ -31,13 +29,7 @@ pub struct Config {
     pub models: Vec<ModelCfg>,
     pub min_left: f64,
     pub host_reserve: f64,
-    pub max_attempts: u32,
-    pub parallel: usize,
     pub worker_timeout_s: u64,
-    pub gate_timeout_s: u64,
-    pub gates: Vec<String>,
-    pub test_globs: Vec<String>,
-    pub protected_globs: Vec<String>,
     pub env_allow: Vec<String>,
     pub agy_allowed_requests: Vec<String>,
     pub agy_vendor_domains: Vec<String>,
@@ -83,8 +75,7 @@ fn read_table(path: &Path) -> Result<Option<toml::Table>> {
 /// Keys a repository's own `relay.toml` may not set: they decide what workers can reach.
 const USER_ONLY: [&str; 5] = ["fake_command", "env_allow", "agy_state_dir", "agy_allowed_requests", "agy_vendor_domains"];
 
-/// defaults ← user config ← `<repo>/relay.toml`. The project layer cannot set [`USER_ONLY`] keys and
-/// can only add to `protected_globs`.
+/// defaults ← user config ← `<repo>/relay.toml`. The project layer cannot set [`USER_ONLY`] keys.
 pub fn load(repo: &Path) -> Result<Config> {
     let mut table: toml::Table = DEFAULTS.parse().context("embedded defaults")?;
     if let Some(path) = user_file()
@@ -95,11 +86,6 @@ pub fn load(repo: &Path) -> Result<Config> {
     if let Some(mut layer) = read_table(&repo.join("relay.toml"))? {
         for k in USER_ONLY {
             layer.remove(k);
-        }
-        if let Some(toml::Value::Array(extra)) = layer.remove("protected_globs")
-            && let Some(toml::Value::Array(base)) = table.get_mut("protected_globs")
-        {
-            base.extend(extra.into_iter().filter(|g| !base.contains(g)).collect::<Vec<_>>());
         }
         table.extend(layer);
     }

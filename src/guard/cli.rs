@@ -1,9 +1,8 @@
-use globset::GlobSet;
 use serde_json::{Value, json};
 use std::io::Read;
-use std::path::{Path, PathBuf};
 
-use super::{Call, Verdict, compile_protected, decide, resolve_against};
+use super::{Call, Verdict, decide};
+use crate::host::Host;
 
 fn parse_claude(val: &Value) -> Result<Call, String> {
     let tool = val
@@ -90,150 +89,35 @@ fn parse_agy(val: &Value) -> Result<Call, String> {
     Ok(Call { tool, command, paths })
 }
 
-fn resolve_guard_context(start_dir: &Path) -> Result<(PathBuf, GlobSet), String> {
-    let mut cur = start_dir.to_path_buf();
-    let wt_dir = loop {
-        if cur.join(".git").exists() {
-            break cur;
-        }
-        if !cur.pop() {
-            return Err("missing guard context".into());
-        }
-    };
-    let dot_git = wt_dir.join(".git");
-    let repo_dir = if dot_git.is_file() {
-        let content = std::fs::read_to_string(&dot_git)
-            .map_err(|_| "missing guard context".to_string())?;
-        let gitdir_raw = content
-            .lines()
-            .find_map(|l| l.strip_prefix("gitdir:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing guard context".to_string())?;
-        let gitdir = resolve_against(Path::new(gitdir_raw), &wt_dir);
-        let common_git = if let Ok(cd) = std::fs::read_to_string(gitdir.join("commondir")) {
-            let rel = cd.trim();
-            if rel.is_empty() {
-                return Err("missing guard context".into());
-            }
-            resolve_against(Path::new(rel), &gitdir)
-        } else {
-            gitdir
-                .parent()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-                .ok_or_else(|| "missing guard context".to_string())?
-        };
-        common_git
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| "missing guard context".to_string())?
-    } else {
-        wt_dir.clone()
-    };
-
-    let ctx_path = repo_dir
-        .join(".relay")
-        .join("guards")
-        .join(format!("{}.json", crate::state::guard_key(&wt_dir)));
-    let raw =
-        std::fs::read_to_string(&ctx_path).map_err(|_| "missing guard context".to_string())?;
-    let json: Value =
-        serde_json::from_str(&raw).map_err(|_| "invalid guard context".to_string())?;
-    let wt_str = json
-        .get("worktree")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
-        .ok_or_else(|| "invalid worktree context".to_string())?;
-    let arr = json
-        .get("protected")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "invalid protected paths".to_string())?;
-    let protected = compile_protected(arr.iter().filter_map(Value::as_str))?;
-    Ok((PathBuf::from(wt_str), protected))
-}
-
-fn evaluate_stdin(format: &str) -> Result<Verdict, String> {
-    let env_wt = std::env::var("RELAY_WORKTREE").ok();
-    let env_prot = std::env::var("RELAY_PROTECTED").ok();
-
-    let env_context = match (env_wt, env_prot) {
-        (Some(worktree), Some(raw_protected)) => {
-            if worktree.is_empty() || !Path::new(&worktree).is_absolute() {
-                return Err("invalid worktree context".to_string());
-            }
-            let protected = compile_protected(raw_protected.lines())?;
-            Some((PathBuf::from(worktree), protected))
-        }
-        (Some(_), None) => return Err("missing protected paths".to_string()),
-        (None, Some(_)) => return Err("missing worktree context".to_string()),
-        (None, None) => None,
-    };
-
-    let mut stdin_buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut stdin_buf)
-        .map_err(|e| format!("stdin read error: {e}"))?;
-    let val: Value = serde_json::from_str(&stdin_buf).map_err(|e| format!("invalid JSON: {e}"))?;
-
-    let (worktree, protected) = match env_context {
-        Some(ctx) => ctx,
-        None => {
-            let start_dir = val
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-                .or_else(|| std::env::current_dir().ok())
-                .ok_or_else(|| "missing guard context".to_string())?;
-            resolve_guard_context(&start_dir)?
-        }
-    };
-
+fn evaluate_stdin(format: Host) -> Result<Verdict, String> {
+    let mut raw = String::new();
+    std::io::stdin().read_to_string(&mut raw).map_err(|e| format!("stdin read error: {e}"))?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
     let call = match format {
-        "claude" => parse_claude(&val)?,
-        "agy" => parse_agy(&val)?,
-        _ => return Err(format!("unknown guard format {format:?}")),
+        Host::Claude => parse_claude(&val)?,
+        Host::Agy => parse_agy(&val)?,
     };
-
-    Ok(decide(&call, &worktree, &protected))
+    Ok(decide(&call))
 }
 
 /// Reads a PreToolUse payload from stdin, writes host-formatted denial JSON if denied, and returns the exit code.
-pub fn run(format: &str) -> i32 {
-    match evaluate_stdin(format) {
-        Ok(Verdict::Allow) => 0,
-        Ok(Verdict::Deny(reason)) => {
-            let payload = match format {
-                "claude" => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": reason,
-                    }
-                }),
-                _ => json!({
-                    "decision": "deny",
-                    "reason": reason,
-                }),
-            };
-            println!("{payload}");
-            0
+/// Unreadable payloads are denied: claude by exit code 2, agy by a deny decision.
+pub fn run(format: Host) -> i32 {
+    let reason = match evaluate_stdin(format) {
+        Ok(Verdict::Allow) => return 0,
+        Ok(Verdict::Deny(reason)) => reason,
+        Err(err) if format == Host::Claude => {
+            eprintln!("guard error: {err}");
+            return 2;
         }
-        Err(err) => {
-            if format == "claude" {
-                eprintln!("guard error: {err}");
-                2
-            } else {
-                println!(
-                    "{}",
-                    json!({
-                        "decision": "deny",
-                        "reason": format!("guard error: {err}"),
-                    })
-                );
-                0
-            }
-        }
-    }
+        Err(err) => format!("guard error: {err}"),
+    };
+    let payload = match format {
+        Host::Claude => json!({
+            "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
+        }),
+        Host::Agy => json!({"decision": "deny", "reason": reason}),
+    };
+    println!("{payload}");
+    0
 }

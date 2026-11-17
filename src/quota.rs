@@ -1,10 +1,8 @@
-//! Quota readers (agy `/usage`, Claude statusline cache), pool pauses, and formatting.
+//! Quota readers (agy `/usage`, Claude statusline cache) and formatting.
 
 use crate::config::{Config, Provider};
-use crate::state::Paths;
-use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +27,6 @@ pub enum Source {
 pub struct PoolQuota {
     pub windows: Vec<Window>,
     pub source: Source,
-    pub paused_until: Option<i64>,
 }
 
 pub type QuotaView = HashMap<String, PoolQuota>;
@@ -220,7 +217,7 @@ fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<W
     for (k, v) in vars {
         cmd.env(k, v);
     }
-    let Ok(Some(out)) = crate::gates::run_detached(cmd, None, 60, ctl.path()) else {
+    let Ok(Some(out)) = crate::process::run_detached(cmd, None, 60, ctl.path()) else {
         return HashMap::new();
     };
     if !out.status.success() {
@@ -260,32 +257,8 @@ pub fn doctor(cfg: &Config) -> (String, bool) {
     (report, ok)
 }
 
-/// Records a pause timestamp (unix seconds) for `pool` in `.relay/pauses.json`.
-pub fn pause(p: &Paths, pool: &str, until: i64) -> Result<()> {
-    let path = p.dir.join("pauses.json");
-    let mut map: BTreeMap<String, i64> = match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
-    };
-    map.insert(pool.to_string(), until);
-    let json = serde_json::to_string_pretty(&map)?;
-    write_atomic(&path, json.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))
-}
-
-fn read_pauses(p: &Paths, now: i64) -> HashMap<String, i64> {
-    let Ok(raw) = std::fs::read_to_string(p.dir.join("pauses.json")) else {
-        return HashMap::new();
-    };
-    let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&raw) else {
-        return HashMap::new();
-    };
-    map.into_iter().filter(|(_, until)| *until > now).collect()
-}
-
-/// Reads quota and active pauses for every distinct pool in `cfg.models`. Never errors.
-pub fn read_all(cfg: &Config, p: &Paths) -> QuotaView {
+/// Reads quota for every distinct pool in `cfg.models`. Never errors.
+pub fn read_all(cfg: &Config) -> QuotaView {
     let now = crate::state::now();
     let dir = cache_dir();
     let has_claude = cfg.models.iter().any(|m| m.provider == Provider::Claude);
@@ -301,7 +274,6 @@ pub fn read_all(cfg: &Config, p: &Paths) -> QuotaView {
     } else {
         HashMap::new()
     };
-    let pauses = read_pauses(p, now);
 
     let mut view = QuotaView::new();
     for m in &cfg.models {
@@ -314,13 +286,11 @@ pub fn read_all(cfg: &Config, p: &Paths) -> QuotaView {
             Provider::Fake => Vec::new(),
         };
         let source = if windows.is_empty() { Source::Unknown } else { Source::Vendor };
-        let paused_until = pauses.get(&m.pool).copied();
         view.insert(
             m.pool.clone(),
             PoolQuota {
                 windows,
                 source,
-                paused_until,
             },
         );
     }
@@ -351,9 +321,6 @@ pub fn format_view(q: &QuotaView) -> String {
     let mut out = String::new();
     for (pool, pq) in pools {
         let mut parts: Vec<String> = pq.windows.iter().map(format_window).collect();
-        if let Some(until) = pq.paused_until {
-            parts.push(format!("paused until {}", utc_hhmm(until)));
-        }
         let tag = match pq.source {
             Source::Vendor => "[vendor]",
             Source::Unknown => "[unknown]",
@@ -379,33 +346,12 @@ mod tests {
     }
 
     #[test]
-    fn format_view_sorts_and_shows_paused() {
+    fn format_view_sorts_pools() {
         let mut q = QuotaView::new();
-        q.insert(
-            "z-pool".into(),
-            PoolQuota {
-                windows: vec![Window {
-                    name: "5h".into(),
-                    left: Some(0.5),
-                    resets_at: Some(3600),
-                }],
-                source: Source::Vendor,
-                paused_until: Some(7200),
-            },
-        );
-        q.insert(
-            "a-pool".into(),
-            PoolQuota {
-                windows: vec![],
-                source: Source::Unknown,
-                paused_until: None,
-            },
-        );
-        let text = format_view(&q);
-        assert_eq!(
-            text,
-            "a-pool  [unknown]\nz-pool  5h 50% left (resets 01:00)  paused until 02:00  [vendor]\n"
-        );
+        let w = Window { name: "5h".into(), left: Some(0.5), resets_at: Some(3600) };
+        q.insert("z-pool".into(), PoolQuota { windows: vec![w], source: Source::Vendor });
+        q.insert("a-pool".into(), PoolQuota { windows: vec![], source: Source::Unknown });
+        assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left (resets 01:00)  [vendor]\n");
     }
 
     #[test]
@@ -415,31 +361,5 @@ mod tests {
         assert_eq!(ws.len(), 2);
         assert_eq!(ws[0].resets_at, crate::state::parse_rfc3339("2026-11-14T17:54:16Z"));
         assert_eq!(ws[1].resets_at, Some(1795201200));
-    }
-
-    #[test]
-    fn read_all_fake_pool_is_unknown_with_future_pause() {
-        let mut cfg: Config = toml::from_str(crate::config::DEFAULTS).unwrap();
-        cfg.models = vec![crate::config::ModelCfg {
-            id: "f1".into(),
-            provider: Provider::Fake,
-            model: "m".into(),
-            tier: 1,
-            family: "f".into(),
-            pool: "fake-pool".into(),
-        }];
-        let tmp = tempfile::tempdir().unwrap();
-        let p = Paths {
-            repo: tmp.path().to_path_buf(),
-            dir: tmp.path().join(".relay"),
-            wt_root: tmp.path().join(".relay-wt"),
-        };
-        let until = crate::state::now() + 600;
-        pause(&p, "fake-pool", until).unwrap();
-        let q = read_all(&cfg, &p);
-        assert_eq!(q.len(), 1);
-        assert_eq!(q["fake-pool"].source, Source::Unknown);
-        assert!(q["fake-pool"].windows.is_empty());
-        assert_eq!(q["fake-pool"].paused_until, Some(until));
     }
 }
