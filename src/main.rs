@@ -123,17 +123,21 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
         let rows = relay::worker::ledger_rows(p);
         rows.iter().rev().find(|r| r["session"] == sid)?["model_id"].as_str().map(String::from)
     });
-    let candidates = match &model {
-        Some(id) => vec![cfg.models.iter().position(|m| &m.id == id).ok_or_else(|| anyhow::anyhow!("unknown model {id}"))?],
-        None => {
-            let host_pool = match a.host {
-                Host::Claude => "claude",
-                Host::Agy => cfg.models.iter().find(|m| m.provider == Provider::Agy).map_or("agy", |m| m.pool.as_str()),
-            };
-            relay::router::candidates(cfg, &relay::quota::read_all(cfg), host_pool, relay::state::now())
-        }
+    let host_pool = match a.host {
+        Host::Claude => "claude",
+        Host::Agy => cfg.models.iter().find(|m| m.provider == Provider::Agy).map_or("agy", |m| m.pool.as_str()),
     };
-    anyhow::ensure!(!candidates.is_empty(), "no model has quota left");
+    let open = relay::router::candidates(cfg, &relay::quota::read_all(cfg), host_pool, relay::state::now());
+    anyhow::ensure!(!open.is_empty(), "no model has quota left (relay quota shows the resets)");
+    let candidates = match &model {
+        Some(id) => {
+            let i = cfg.models.iter().position(|m| &m.id == id).ok_or_else(|| anyhow::anyhow!("unknown model {id}"))?;
+            // A worker started on a nearly empty pool dies mid-task and wastes everything it spent.
+            anyhow::ensure!(open.contains(&i), "{id} is nearly out of quota (relay quota shows the reset)");
+            vec![i]
+        }
+        None => open,
+    };
     let timeout = a.timeout.unwrap_or(cfg.worker_timeout_s);
     for (n, &i) in candidates.iter().enumerate() {
         let o = relay::worker::call(cfg, p, i, a.effort, &prompt, a.resume.as_deref(), a.keep || a.resume.is_some(), timeout);
