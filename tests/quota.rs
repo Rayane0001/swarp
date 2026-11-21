@@ -99,12 +99,16 @@ fn read_all_from_caches() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("cache");
     std::fs::create_dir_all(cache.join("relay")).unwrap();
-    std::fs::write(cache.join("relay/agy-usage.json"), AGY).unwrap();
+    // Resets in the future, so the cache stays valid and the real agy is never called.
+    std::fs::write(cache.join("relay/agy-usage.json"), AGY.replace("2026-11-", "2099-11-")).unwrap();
     let now = relay::state::now();
     let c = serde_json::json!({"at": now, "rate_limits": serde_json::from_str::<serde_json::Value>(CLAUDE).unwrap()["rate_limits"]});
     std::fs::write(cache.join("relay/claude-usage.json"), c.to_string()).unwrap();
     unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
-    let cfg: relay::config::Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    std::fs::write(cache.join("relay/agy-models.txt"), include_str!("fixtures/agy_models.txt")).unwrap();
+    let mut cfg: relay::config::Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    quota::add_agy_models(&mut cfg);
+    assert_eq!(cfg.models[0].id, "gemini-4-argon", "discovered agy models come first");
     let q = quota::read_all(&cfg);
     assert!(matches!(q["claude"].source, Source::Vendor));
     assert!((win(&q["claude"].windows, "5h").left.unwrap() - 0.62).abs() < 1e-9);

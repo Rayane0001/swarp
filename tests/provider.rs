@@ -3,7 +3,10 @@ use relay::provider::{self, CallSpec, Effort};
 use std::path::Path;
 
 fn cfg() -> Config {
-    toml::from_str(relay::config::DEFAULTS).unwrap()
+    let mut c: Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    let usage = include_str!("fixtures/agy_usage.json");
+    c.models.extend(relay::config::agy_families(include_str!("fixtures/agy_models.txt"), usage, &c.agy_exclude));
+    c
 }
 
 fn argv(c: &Config, id: &str, effort: Effort, resume: Option<&str>) -> Vec<String> {
@@ -41,13 +44,13 @@ fn claude_argv() {
 #[test]
 fn agy_argv_puts_effort_in_the_model_slug_when_it_can() {
     let mut c = cfg();
-    let a = argv(&c, "agy-hydrogen", Effort::High, None);
+    let a = argv(&c, "gemini-4-hydrogen", Effort::High, None);
     assert_eq!(&a[..3], &["agy", "-p", "P"]);
     assert_eq!(after(&a, "--model"), "gemini-4-hydrogen-high");
     assert_eq!(after(&a, "--agent"), "worker");
     assert_eq!(after(&a, "--output-format"), "json");
     assert!(a.contains(&"--disable-slash-commands".into()) && !a.contains(&"--effort".into()));
-    assert_eq!(after(&argv(&c, "agy-argon", Effort::Medium, None), "--model"), "gemini-4-argon-medium");
+    assert_eq!(after(&argv(&c, "gemini-4-argon", Effort::Medium, None), "--model"), "gemini-4-argon-medium");
     c.models.push(relay::config::ModelCfg {
         id: "agy-plain".into(),
         provider: Provider::Agy,
@@ -62,7 +65,7 @@ fn agy_argv_puts_effort_in_the_model_slug_when_it_can() {
 fn resume_flags() {
     let c = cfg();
     assert_eq!(after(&argv(&c, "claude-opus", Effort::High, Some("s1")), "--resume"), "s1");
-    assert_eq!(after(&argv(&c, "agy-opus", Effort::High, Some("c1")), "--conversation"), "c1");
+    assert_eq!(after(&argv(&c, "claude-opus-5-5", Effort::High, Some("c1")), "--conversation"), "c1");
 }
 
 #[test]

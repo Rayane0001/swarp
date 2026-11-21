@@ -74,7 +74,12 @@ struct WorkArgs {
 
 fn main() -> ExitCode {
     let res = match Cli::parse().cmd {
-        Cmd::Work(a) => repo().and_then(|(p, cfg)| work(&p, &cfg, a)),
+        Cmd::Work(a) => repo().and_then(|(p, mut cfg)| {
+            if !a.model.as_ref().is_some_and(|id| cfg.models.iter().any(|m| &m.id == id)) {
+                relay::quota::add_agy_models(&mut cfg);
+            }
+            work(&p, &cfg, a)
+        }),
         Cmd::Forget { session } => repo().map(|(p, cfg)| {
             relay::worker::forget(&cfg, &p, &session);
             ExitCode::SUCCESS
@@ -83,8 +88,12 @@ fn main() -> ExitCode {
             print!("{}", usage(&p));
             ExitCode::SUCCESS
         }),
-        Cmd::Quota => repo().map(|(_, cfg)| {
+        Cmd::Quota => repo().map(|(_, mut cfg)| {
+            relay::quota::add_agy_models(&mut cfg);
             print!("{}", relay::quota::format_view(&relay::quota::read_all(&cfg)));
+            for m in &cfg.models {
+                println!("model {}  [{}]", m.id, m.pool);
+            }
             ExitCode::SUCCESS
         }),
         Cmd::Doctor => repo().map(|(_, cfg)| {

@@ -135,3 +135,18 @@ fn agy_state_dir_user_only() {
     let cfg = relay::config::load(repo.path()).unwrap();
     assert_eq!(cfg.agy_state_dir(), Some(custom));
 }
+
+#[test]
+fn agy_families_follow_the_live_lists() {
+    let models = include_str!("fixtures/agy_models.txt");
+    let usage = include_str!("fixtures/agy_usage.json");
+    let found = relay::config::agy_families(models, usage, &["flash".into()]);
+    let got: Vec<(&str, &str, &str)> = found.iter().map(|m| (m.id.as_str(), m.model.as_str(), m.pool.as_str())).collect();
+    // Neon has no quota group in this usage fixture; flash is excluded; orchestrator and gpt-oss lack medium+high.
+    assert_eq!(got, [
+        ("gemini-4-argon", "gemini-4-argon-{effort}", "Gemini 4 Argon"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen-{effort}", "Gemini Models"),
+        ("claude-opus-5-5", "claude-opus-5-5-{effort}", "Claude and GPT models"),
+        ("claude-sonnet-5-5", "claude-sonnet-5-5-{effort}", "Claude and GPT models"),
+    ]);
+}

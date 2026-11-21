@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AGY_TTL_S: i64 = 300;
+const MODELS_TTL_S: i64 = 24 * 3600;
 const CLAUDE_TTL_S: i64 = 6 * 3600;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,56 +184,68 @@ pub fn record_claude_statusline(raw: &[u8]) {
     }
 }
 
-fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
-    if let Some(d) = dir {
-        let path = d.join("agy-usage.json");
-        if let Ok(meta) = std::fs::metadata(&path)
-            && let Ok(mtime) = meta.modified()
-            && now.saturating_sub(system_time_to_unix(mtime)) < AGY_TTL_S
-            && let Ok(raw) = std::fs::read_to_string(&path)
-        {
-            let cached = parse_agy_usage(&raw);
-            let expired_exhausted = cached.values().flatten().any(|w| {
-                w.left.is_some_and(|l| l < 0.5) && w.resets_at.is_some_and(|r| r <= now)
-            });
-            if !expired_exhausted {
-                return cached;
-            }
-        }
-    }
-
+/// Runs `agy <args>` through the egress filter and returns its stdout, or `None` on any failure.
+fn run_agy(cfg: &Config, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("agy");
-    cmd.args(["-p", "/usage", "--output-format", "json"])
-        .stdin(Stdio::null())
-        .env_clear();
-    for (k, v) in crate::provider::env_for(cfg, Provider::Agy) {
-        cmd.env(k, v);
-    }
-    let Ok(ctl) = crate::worker::neutral_tempdir() else {
-        return HashMap::new();
-    };
-    let Ok(vars) = crate::proxy::env(&cfg.agy_allowed_requests, &cfg.agy_vendor_domains, ctl.path()) else {
-        return HashMap::new();
-    };
-    for (k, v) in vars {
-        cmd.env(k, v);
-    }
-    let Ok(Some(out)) = crate::process::run_detached(cmd, None, 60, ctl.path()) else {
-        return HashMap::new();
-    };
-    if !out.status.success() {
-        return HashMap::new();
-    }
-    let Ok(raw) = String::from_utf8(out.stdout) else {
-        return HashMap::new();
-    };
-    let parsed = parse_agy_usage(&raw);
-    if !parsed.is_empty()
-        && let Some(d) = dir
+    cmd.args(args).stdin(Stdio::null()).env_clear().envs(crate::provider::env_for(cfg, Provider::Agy));
+    let ctl = crate::worker::neutral_tempdir().ok()?;
+    cmd.envs(crate::proxy::env(&cfg.agy_allowed_requests, &cfg.agy_vendor_domains, ctl.path()).ok()?);
+    let out = crate::process::run_detached(cmd, None, 60, ctl.path()).ok()??;
+    out.status.success().then_some(out.stdout).and_then(|o| String::from_utf8(o).ok())
+}
+
+/// `agy <args>` output cached in `dir/<file>` for `ttl` seconds while `ok` accepts it; a failed refresh falls back
+/// to the stale cache.
+fn agy_cached(cfg: &Config, dir: Option<&Path>, args: &[&str], file: &str, ttl: i64, ok: impl Fn(&str) -> bool) -> Option<String> {
+    let path = dir.map(|d| d.join(file));
+    let cached = path.as_ref().and_then(|p| {
+        let age = crate::state::now().saturating_sub(system_time_to_unix(std::fs::metadata(p).ok()?.modified().ok()?));
+        Some((age, std::fs::read_to_string(p).ok()?))
+    });
+    if let Some((age, raw)) = &cached
+        && *age < ttl
+        && ok(raw)
     {
-        let _ = write_atomic(&d.join("agy-usage.json"), raw.as_bytes());
+        return Some(raw.clone());
     }
-    parsed
+    match run_agy(cfg, args) {
+        Some(raw) if ok(&raw) => {
+            if let Some(p) = &path {
+                let _ = write_atomic(p, raw.as_bytes());
+            }
+            Some(raw)
+        }
+        _ => cached.map(|(_, raw)| raw),
+    }
+}
+
+/// Raw `agy /usage` JSON; refreshed early when a cached window that was nearly spent has since reset.
+fn agy_usage(cfg: &Config, dir: Option<&Path>, now: i64) -> Option<String> {
+    let ok = |raw: &str| {
+        let parsed = parse_agy_usage(raw);
+        !parsed.is_empty()
+            && !parsed.values().flatten().any(|w| w.left.is_some_and(|l| l < 0.5) && w.resets_at.is_some_and(|r| r <= now))
+    };
+    agy_cached(cfg, dir, &["-p", "/usage", "--output-format", "json"], "agy-usage.json", AGY_TTL_S, ok)
+}
+
+fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
+    agy_usage(cfg, dir, now).map_or_else(HashMap::new, |raw| parse_agy_usage(&raw))
+}
+
+/// Puts every agy model family offered now ahead of the configured models, so agy updates need no config change.
+pub fn add_agy_models(cfg: &mut Config) {
+    if !cfg.agy_discover {
+        return;
+    }
+    let dir = cache_dir();
+    let list = agy_cached(cfg, dir.as_deref(), &["models"], "agy-models.txt", MODELS_TTL_S, |raw| raw.contains('\t'));
+    let (Some(list), Some(usage)) = (list, agy_usage(cfg, dir.as_deref(), crate::state::now())) else {
+        return;
+    };
+    let found = crate::config::agy_families(&list, &usage, &cfg.agy_exclude);
+    cfg.models.retain(|m| !found.iter().any(|f| f.id == m.id));
+    cfg.models.splice(0..0, found);
 }
 
 /// One uncached `agy /usage` through the egress filter: checks auth, the allowlist and the output format.

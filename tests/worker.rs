@@ -92,7 +92,8 @@ fn agy_setup_names_the_guard_and_stays_out_of_git() {
 fn relay(tmp: &Path, config: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let xdg = tmp.join("xdg");
     std::fs::create_dir_all(xdg.join("relay")).unwrap();
-    std::fs::write(xdg.join("relay/config.toml"), config).unwrap();
+    // Only the configured fake models: the real agy must never be discovered or called.
+    std::fs::write(xdg.join("relay/config.toml"), format!("agy_discover = false\n{config}")).unwrap();
     let r = tmp.join("a & b/repo");
     if !r.exists() {
         repo(tmp);
