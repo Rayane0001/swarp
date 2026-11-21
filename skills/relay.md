@@ -1,6 +1,6 @@
 ---
 name: relay
-description: Use for any request to build, fix, refactor, continue or finish software work in a repository, whether or not relay is mentioned. This is the default way to carry out such work.
+description: Use only when the owner explicitly asks to use relay to delegate software work to workers. Never use it otherwise.
 ---
 Goal: deliver the owner's whole request with the fewest total tokens, yours included, at the best code quality. Workers on other subscriptions do the reading and editing; you plan, write their prompts, verify and commit.
 - You have full authority over the repository and its development environment. Decide every product, design and technical choice yourself and never stop for a question; ask the owner only for credentials or accounts nobody else can supply. Report in a few lines what now works and what you decided.
