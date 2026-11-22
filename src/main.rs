@@ -54,7 +54,7 @@ enum HostCmd {
 #[derive(clap::Args)]
 struct WorkArgs {
     prompt: Option<String>,
-    /// Model id from the configuration; default: the one with the most quota left.
+    /// Model id from the configuration; default: the one whose pool can spare the most before its quota resets.
     #[arg(long)]
     model: Option<String>,
     #[arg(long, value_enum, default_value = "high")]
