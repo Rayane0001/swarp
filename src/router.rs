@@ -1,7 +1,7 @@
 //! Quota-aware model choice: which configured models can take a call now, best first.
 
 use crate::config::{Config, Provider};
-use crate::quota::{PoolQuota, QuotaView};
+use crate::quota::{QuotaView, Window};
 
 fn provider_available(provider: Provider) -> bool {
     match provider {
@@ -12,8 +12,8 @@ fn provider_available(provider: Provider) -> bool {
 }
 
 /// The lowest known remaining fraction across a pool's live windows, or `None` if unknown.
-fn headroom(pq: Option<&PoolQuota>, now: i64) -> Option<f64> {
-    pq?.windows
+fn headroom(ws: Option<&Vec<Window>>, now: i64) -> Option<f64> {
+    ws?
         .iter()
         .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
         .filter_map(|w| w.left.filter(|l| l.is_finite()))
@@ -22,8 +22,8 @@ fn headroom(pq: Option<&PoolQuota>, now: i64) -> Option<f64> {
 
 /// The share of a pool that can be spent per day before its windows reset: quota left unspent at a reset is lost,
 /// so the pool that can spare the most per day goes first. A window without a known reset counts as a week away.
-fn spare_per_day(pq: Option<&PoolQuota>, now: i64) -> Option<f64> {
-    pq?.windows
+fn spare_per_day(ws: Option<&Vec<Window>>, now: i64) -> Option<f64> {
+    ws?
         .iter()
         .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
         .filter_map(|w| {
@@ -61,7 +61,6 @@ pub fn candidates(cfg: &Config, q: &QuotaView, host_pool: &str, now: i64) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quota::{Source, Window};
 
     #[test]
     fn the_pool_that_resets_soonest_goes_first_and_empty_pools_are_skipped() {
@@ -69,15 +68,14 @@ mod tests {
         let m = |id: &str| crate::config::ModelCfg { id: id.into(), provider: Provider::Fake, model: id.into(), pool: id.into() };
         cfg.models = vec![m("week"), m("soon"), m("empty"), m("unknown"), m("claude")];
         let w = |left: f64, days: i64| Window { name: "w".into(), left: Some(left), resets_at: Some(days * 86400) };
-        let pool = |ws: Vec<Window>| PoolQuota { windows: ws, source: Source::Vendor };
         let q = QuotaView::from([
-            ("week".into(), pool(vec![w(0.9, 7)])),
-            ("soon".into(), pool(vec![w(0.5, 1), w(0.9, 7)])),
-            ("empty".into(), pool(vec![w(0.05, 1)])),
-            ("claude".into(), pool(vec![w(1.0, 1)])),
+            ("week".into(), vec![w(0.9, 7)]),
+            ("soon".into(), vec![w(0.5, 1), w(0.9, 7)]),
+            ("empty".into(), vec![w(0.05, 1)]),
+            ("claude".into(), vec![w(1.0, 1)]),
         ]);
         assert_eq!(candidates(&cfg, &q, "claude", 0), [0, 1, 3, 4]);
-        let q = QuotaView::from([("week".into(), pool(vec![w(0.9, 7)])), ("soon".into(), pool(vec![w(0.5, 1)]))]);
+        let q = QuotaView::from([("week".into(), vec![w(0.9, 7)]), ("soon".into(), vec![w(0.5, 1)])]);
         assert_eq!(candidates(&cfg, &q, "claude", 0), [1, 0, 2, 3, 4]);
     }
 }

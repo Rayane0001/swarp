@@ -18,19 +18,8 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    Vendor,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PoolQuota {
-    pub windows: Vec<Window>,
-    pub source: Source,
-}
-
-pub type QuotaView = HashMap<String, PoolQuota>;
+/// Windows per pool; a pool without windows has unknown quota.
+pub type QuotaView = HashMap<String, Vec<Window>>;
 
 /// Returns `$XDG_CACHE_HOME/relay` (falling back to the platform cache dir).
 pub fn cache_dir() -> Option<PathBuf> {
@@ -274,40 +263,20 @@ pub fn doctor(cfg: &Config) -> (String, bool) {
 pub fn read_all(cfg: &Config) -> QuotaView {
     let now = crate::state::now();
     let dir = cache_dir();
-    let has_claude = cfg.models.iter().any(|m| m.provider == Provider::Claude);
-    let has_agy = cfg.models.iter().any(|m| m.provider == Provider::Agy);
-
-    let claude_windows = if has_claude {
-        dir.as_deref().map(|d| read_claude(d, now)).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let agy_map = if has_agy {
-        read_agy(cfg, dir.as_deref(), now)
-    } else {
-        HashMap::new()
-    };
-
-    let mut view = QuotaView::new();
-    for m in &cfg.models {
-        if view.contains_key(&m.pool) {
-            continue;
-        }
-        let windows = match m.provider {
-            Provider::Claude => claude_windows.clone(),
-            Provider::Agy => agy_map.get(&m.pool).cloned().unwrap_or_default(),
-            Provider::Fake => Vec::new(),
-        };
-        let source = if windows.is_empty() { Source::Unknown } else { Source::Vendor };
-        view.insert(
-            m.pool.clone(),
-            PoolQuota {
-                windows,
-                source,
-            },
-        );
-    }
-    view
+    let uses = |p| cfg.models.iter().any(|m| m.provider == p);
+    let claude = if uses(Provider::Claude) { dir.as_deref().map(|d| read_claude(d, now)).unwrap_or_default() } else { Vec::new() };
+    let agy = if uses(Provider::Agy) { read_agy(cfg, dir.as_deref(), now) } else { HashMap::new() };
+    cfg.models
+        .iter()
+        .map(|m| {
+            let windows = match m.provider {
+                Provider::Claude => claude.clone(),
+                Provider::Agy => agy.get(&m.pool).cloned().unwrap_or_default(),
+                Provider::Fake => Vec::new(),
+            };
+            (m.pool.clone(), windows)
+        })
+        .collect()
 }
 
 fn utc_hhmm(ts: i64) -> String {
@@ -328,23 +297,16 @@ fn format_window(w: &Window) -> String {
 
 /// Formats `q` as one line per pool sorted by pool name, with UTC `HH:MM` times and source tag last.
 pub fn format_view(q: &QuotaView) -> String {
-    let mut pools: Vec<(&String, &PoolQuota)> = q.iter().collect();
-    pools.sort_by(|a, b| a.0.cmp(b.0));
-
-    let mut out = String::new();
-    for (pool, pq) in pools {
-        let mut parts: Vec<String> = pq.windows.iter().map(format_window).collect();
-        let tag = match pq.source {
-            Source::Vendor => "[vendor]",
-            Source::Unknown => "[unknown]",
-        };
-        parts.push(tag.to_string());
-        out.push_str(pool);
-        out.push_str("  ");
-        out.push_str(&parts.join("  "));
-        out.push('\n');
-    }
-    out
+    let mut pools: Vec<_> = q.iter().collect();
+    pools.sort_by_key(|(pool, _)| *pool);
+    pools
+        .into_iter()
+        .map(|(pool, ws)| {
+            let mut parts: Vec<String> = ws.iter().map(format_window).collect();
+            parts.push((if ws.is_empty() { "[unknown]" } else { "[vendor]" }).into());
+            format!("{pool}  {}\n", parts.join("  "))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -362,8 +324,8 @@ mod tests {
     fn format_view_sorts_pools() {
         let mut q = QuotaView::new();
         let w = Window { name: "5h".into(), left: Some(0.5), resets_at: Some(3600) };
-        q.insert("z-pool".into(), PoolQuota { windows: vec![w], source: Source::Vendor });
-        q.insert("a-pool".into(), PoolQuota { windows: vec![], source: Source::Unknown });
+        q.insert("z-pool".into(), vec![w]);
+        q.insert("a-pool".into(), vec![]);
         assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left (resets 01:00)  [vendor]\n");
     }
 

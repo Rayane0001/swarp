@@ -1,5 +1,5 @@
 mod common;
-use relay::quota::{self, Source};
+use relay::quota;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -110,9 +110,8 @@ fn read_all_from_caches() {
     quota::add_agy_models(&mut cfg);
     assert_eq!(cfg.models[0].id, "gemini-4-argon", "discovered agy models come first");
     let q = quota::read_all(&cfg);
-    assert!(matches!(q["claude"].source, Source::Vendor));
-    assert!((win(&q["claude"].windows, "5h").left.unwrap() - 0.62).abs() < 1e-9);
-    assert!(matches!(q["Gemini Models"].source, Source::Vendor));
+    assert!((win(&q["claude"], "5h").left.unwrap() - 0.62).abs() < 1e-9);
+    assert!(!q["Gemini Models"].is_empty());
     let text = quota::format_view(&q);
     assert_eq!(text.lines().count(), 4, "{text}");
     let line = text.lines().find(|l| l.starts_with("claude")).unwrap();
@@ -122,6 +121,6 @@ fn read_all_from_caches() {
 #[test]
 fn unknown_pool_formats() {
     let mut q = quota::QuotaView::new();
-    q.insert("x".into(), quota::PoolQuota { windows: vec![], source: Source::Unknown });
+    q.insert("x".into(), vec![]);
     assert_eq!(quota::format_view(&q).trim(), "x  [unknown]");
 }
