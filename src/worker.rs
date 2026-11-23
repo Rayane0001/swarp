@@ -39,9 +39,10 @@ pub fn call(
     let (parsed, failed) = match launch(cfg, p, model, effort, prompt, resume, timeout_s) {
         Ok(out) => {
             let mut parsed = provider::parse(m.provider, &String::from_utf8_lossy(&out.stdout));
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-            parsed.limit_hit |= parsed.error.is_some() && provider::is_auth_error(&stderr);
-            let failed = parsed.error.clone();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parsed.limit_hit |= parsed.error.is_some() && provider::is_limit(&stderr.to_ascii_lowercase());
+            let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            let failed = parsed.error.clone().map(|e| last.map_or(e.clone(), |l| format!("{e} ({l})")));
             (parsed, failed)
         }
         Err(e) => (Parsed::default(), Some(e)),
@@ -81,7 +82,7 @@ fn launch(
         if m.provider == Provider::Agy {
             setup_agy(&p.repo, &guard_bin).map_err(|e| format!("worker setup failed: {e:#}"))?;
         }
-        let argv = provider::argv(&CallSpec { model: m, effort, prompt, resume, guard_bin: &guard_bin });
+        let argv = provider::argv(&CallSpec { model: m, effort, prompt, resume, guard_bin: &guard_bin, timeout_s });
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
@@ -102,7 +103,8 @@ fn launch(
     let stdin = (m.provider == Provider::Fake).then_some(prompt.as_bytes());
     let ran = match m.provider {
         #[cfg(unix)]
-        Provider::Agy => process::run_detached(cmd, stdin, timeout_s, iso.path()),
+        // Backstop only: agy's own --print-timeout normally ends it first, with its usage.
+        Provider::Agy => process::run_detached(cmd, stdin, timeout_s + 120, iso.path()),
         _ => process::run_timeout(cmd, stdin, timeout_s),
     };
     match ran {

@@ -26,6 +26,7 @@ pub struct CallSpec<'a> {
     pub prompt: &'a str,
     pub resume: Option<&'a str>,
     pub guard_bin: &'a Path,
+    pub timeout_s: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -64,6 +65,8 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
         Provider::Agy => vec![
             "agy".into(), "-p".into(), spec.prompt.into(), "--agent".into(), "worker".into(), "--model".into(), model,
             "--output-format".into(), "json".into(), "--disable-slash-commands".into(),
+            // agy stops itself and still prints its usage and conversation id.
+            "--print-timeout".into(), format!("{}s", spec.timeout_s),
         ],
         Provider::Fake => vec!["fake".into(), "-p".into(), spec.prompt.into(), "--model".into(), model],
     };
@@ -89,7 +92,7 @@ fn usage(v: &Value, cache_key: &str) -> (u64, u64, u64) {
     (n("input_tokens"), n("output_tokens"), n(cache_key))
 }
 
-fn is_limit(lower: &str) -> bool {
+pub(crate) fn is_limit(lower: &str) -> bool {
     ["usage limit", "rate limit", "quota", "resource_exhausted"].iter().any(|k| lower.contains(k)) || is_auth_error(lower)
 }
 
@@ -110,21 +113,24 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
         Value::Array(a) => a.iter().rev().find(|e| e["type"] == "result").unwrap_or(&Value::Null),
         v => v,
     };
-    let (ok, text, session, cache_key) = match provider {
+    let (ok, status, text, session, cache_key) = match provider {
         Provider::Claude => (
             obj["is_error"] != true && obj["api_error_status"] != 429,
+            &obj["subtype"],
             obj["result"].as_str(),
             obj["session_id"].as_str(),
             "cache_read_input_tokens",
         ),
         Provider::Agy | Provider::Fake => (
             obj["status"] == "SUCCESS",
-            obj["response"].as_str().or(obj["error"].as_str()),
+            &obj["status"],
+            obj["response"].as_str(),
             obj["conversation_id"].as_str(),
             "cache_read_tokens",
         ),
     };
-    let text = text.unwrap_or_default().to_string();
+    // On failure the last text is often just the worker's last sentence: the error field says why.
+    let text = obj["error"].as_str().filter(|_| !ok).or(text).unwrap_or_default().to_string();
     let (input_tokens, output_tokens, cache_read_tokens) = usage(obj, cache_key);
     let limit_hit = !ok && is_limit(&text.to_ascii_lowercase()) || obj["api_error_status"] == 429;
     Parsed {
@@ -135,7 +141,11 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
         cache_read_tokens,
         cost_usd: obj["total_cost_usd"].as_f64(),
         limit_hit,
-        error: (!ok).then(|| if text.is_empty() { "the worker returned an error".into() } else { text }),
+        error: (!ok).then(|| match (status.as_str(), text.is_empty()) {
+            (_, true) => "the worker returned an error".into(),
+            (Some(s), false) => format!("{s}: {text}"),
+            (None, false) => text,
+        }),
     }
 }
 

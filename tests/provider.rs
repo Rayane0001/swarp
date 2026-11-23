@@ -11,7 +11,7 @@ fn cfg() -> Config {
 
 fn argv(c: &Config, id: &str, effort: Effort, resume: Option<&str>) -> Vec<String> {
     let m = c.models.iter().find(|m| m.id == id).unwrap();
-    provider::argv(&CallSpec { model: m, effort, prompt: "P", resume, guard_bin: Path::new("/x/a & b/relay") })
+    provider::argv(&CallSpec { model: m, effort, prompt: "P", resume, guard_bin: Path::new("/x/a & b/relay"), timeout_s: 60 })
 }
 
 fn after<'a>(a: &'a [String], flag: &str) -> &'a str {
@@ -38,7 +38,7 @@ fn claude_argv() {
     let h = &s["hooks"]["PreToolUse"][0];
     assert_eq!((h["matcher"].as_str(), h["hooks"][0]["type"].as_str()), (Some("*"), Some("command")));
     assert_eq!(h["hooks"][0]["command"], "'/x/a & b/relay' guard --format claude");
-    assert!(!a.contains(&"--resume".into()));
+    assert!(!a.contains(&"--resume".into()) && !a.contains(&"--print-timeout".into()));
 }
 
 #[test]
@@ -48,6 +48,7 @@ fn agy_argv_puts_effort_in_the_model_slug_when_it_can() {
     assert_eq!(&a[..3], &["agy", "-p", "P"]);
     assert_eq!(after(&a, "--model"), "gemini-4-hydrogen-high");
     assert_eq!(after(&a, "--agent"), "worker");
+    assert_eq!(after(&a, "--print-timeout"), "60s");
     assert_eq!(after(&a, "--output-format"), "json");
     assert!(a.contains(&"--disable-slash-commands".into()) && !a.contains(&"--effort".into()));
     assert_eq!(after(&argv(&c, "gemini-4-argon", Effort::Medium, None), "--model"), "gemini-4-argon-medium");
@@ -114,7 +115,9 @@ fn limit_detection() {
     let p = provider::parse(Provider::Claude, r#"{"type":"result","is_error":true,"api_error_status":null,"result":"Rate limit exceeded"}"#);
     assert!(p.limit_hit);
     let p = provider::parse(Provider::Agy, r#"{"status":"ERROR","response":"tool failed"}"#);
-    assert!(!p.limit_hit && p.error.as_deref() == Some("tool failed"));
+    assert!(!p.limit_hit && p.error.as_deref() == Some("ERROR: tool failed"));
+    let p = provider::parse(Provider::Agy, r#"{"status":"ERROR","response":"Now main.rs.","error":"RESOURCE_EXHAUSTED: quota"}"#);
+    assert!(p.limit_hit && p.error.as_deref() == Some("ERROR: RESOURCE_EXHAUSTED: quota"));
 }
 
 #[test]

@@ -22,7 +22,7 @@ fn claude_worker_is_bare() {
     let tmp = tempfile::tempdir().unwrap();
     let r = repo(tmp.path());
     let cfg = cfg();
-    let spec = CallSpec { model: &cfg.models[model(&cfg, "claude-sonnet")], effort: Effort::Medium, prompt: "Reply ok without tools.", resume: None, guard_bin: Path::new(bin()) };
+    let spec = CallSpec { model: &cfg.models[model(&cfg, "claude-sonnet")], effort: Effort::Medium, prompt: "Reply ok without tools.", resume: None, guard_bin: Path::new(bin()), timeout_s: 120 };
     let mut argv = provider::argv(&spec);
     let i = argv.iter().position(|a| a == "--output-format").unwrap();
     argv[i + 1] = "stream-json".into();
