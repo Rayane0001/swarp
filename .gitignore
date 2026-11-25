@@ -1,3 +1,4 @@
 target/
 .relay/
 .claude/.headroom*
+__pycache__/

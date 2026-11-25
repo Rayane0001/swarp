@@ -1,0 +1,196 @@
+//! What Claude Code sessions in a repository spent, read from their transcripts: the coordinator and each worker
+//! it started, with model, effort, tokens and cost at list prices. Transcripts hold each agent's own requests only:
+//! what a session spent beside them (web tools, permission checks) shows only in the cost Claude Code counted.
+
+use crate::config::Config;
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+/// Sessions listed when none is named.
+const RECENT: usize = 10;
+
+#[derive(Default)]
+struct Agent {
+    name: String,
+    model: String,
+    effort: String,
+    turns: usize,
+    /// Input, 5-minute cache writes, 1-hour cache writes, cache reads, output.
+    tokens: [u64; 5],
+    started: i64,
+    ended: i64,
+}
+
+fn read_agent(path: &Path, name: String) -> Agent {
+    let mut a = Agent { name, started: i64::MAX, ..Default::default() };
+    let Ok(file) = std::fs::File::open(path) else { return a };
+    // A message is logged once per content block: the last record of an id holds its usage.
+    let mut messages: HashMap<String, [u64; 5]> = HashMap::new();
+    let lines = BufReader::new(file).lines().map_while(Result::ok).filter(|l| l.contains(r#""type":"assistant""#));
+    for r in lines.filter_map(|l| serde_json::from_str::<Value>(&l).ok()).filter(|r| r["type"] == "assistant") {
+        let (m, u) = (&r["message"], &r["message"]["usage"]);
+        let Some(id) = m["id"].as_str() else { continue };
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let writes = match &u["cache_creation"] {
+            Value::Object(c) => [n(&c["ephemeral_5m_input_tokens"]), n(&c["ephemeral_1h_input_tokens"])],
+            _ => [n(&u["cache_creation_input_tokens"]), 0],
+        };
+        messages.insert(id.into(), [n(&u["input_tokens"]), writes[0], writes[1], n(&u["cache_read_input_tokens"]), n(&u["output_tokens"])]);
+        if let Some(model) = m["model"].as_str().filter(|s| !s.starts_with('<')) {
+            a.model = model.into();
+        }
+        if let Some(effort) = r["effort"].as_str() {
+            a.effort = effort.into();
+        }
+        if let Some(t) = r["timestamp"].as_str().and_then(crate::state::parse_rfc3339) {
+            (a.started, a.ended) = (a.started.min(t), a.ended.max(t));
+        }
+    }
+    a.turns = messages.len();
+    for m in messages.values() {
+        for (total, t) in a.tokens.iter_mut().zip(m) {
+            *total += t;
+        }
+    }
+    a
+}
+
+/// The coordinator first, then its workers in the order they started.
+fn read_session(file: &Path) -> Vec<Agent> {
+    let mut workers: Vec<Agent> = std::fs::read_dir(file.with_extension("").join("subagents"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| {
+            let meta = std::fs::read_to_string(p.with_extension("meta.json")).unwrap_or_default();
+            let meta: Value = serde_json::from_str(&meta).unwrap_or_default();
+            let field = |k: &str| meta[k].as_str().unwrap_or("?").to_string();
+            read_agent(&p, format!("{} [{}]", field("description"), field("agentType")))
+        })
+        .collect();
+    workers.sort_by_key(|a| a.started);
+    let mut agents = vec![read_agent(file, "coordinator".into())];
+    agents.extend(workers);
+    agents
+}
+
+/// Transcripts of the sessions run in `repo`, oldest first.
+fn session_files(projects: &Path, repo: &Path) -> Vec<PathBuf> {
+    let slug: String = repo.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let mut files: Vec<_> = std::fs::read_dir(projects.join(slug))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p)))
+        .collect();
+    files.sort();
+    files.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Dollars at the list prices of `claude_prices`; a model of no listed family counts as 0.
+fn cost(cfg: &Config, a: &Agent) -> f64 {
+    let Some([input, read, output]) = cfg.claude_prices.iter().find(|(family, _)| a.model.contains(family.as_str())).map(|(_, p)| *p) else {
+        return 0.0;
+    };
+    let [i, w5, w1, r, o] = a.tokens.map(|t| t as f64 / 1e6);
+    (i + 1.25 * w5 + 2.0 * w1) * input + r * read + o * output
+}
+
+fn id(file: &Path) -> String {
+    file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+fn share(part: f64, total: f64) -> f64 {
+    if total > 0.0 { 100.0 * part / total } else { 0.0 }
+}
+
+/// One line per agent of a session, then what the session moved of the Claude windows.
+fn detail(cfg: &Config, file: &Path, quota: Option<&Path>) -> String {
+    let agents = read_session(file);
+    let total: f64 = agents.iter().map(|a| cost(cfg, a)).sum();
+    let mut out: String = agents
+        .iter()
+        .map(|a| {
+            let [i, w5, w1, r, o] = a.tokens;
+            let c = cost(cfg, a);
+            format!(
+                "{}  {} {}  {} turns  {i} in  {} written  {r} cached  {o} out  ${c:.2}  {:.0}%  {} s\n",
+                a.name, a.model, a.effort, a.turns, w5 + w1, share(c, total), (a.ended - a.started).max(0)
+            )
+        })
+        .collect();
+    if let Some(moved) = quota.and_then(|d| crate::quota::session_moved(d, &id(file))) {
+        out += &format!("{moved}\n");
+    }
+    out
+}
+
+/// One line for a session: its start and length, its coordinator, its workers, its cost and the coordinator's share.
+fn summary(cfg: &Config, file: &Path, quota: Option<&Path>) -> String {
+    let agents = read_session(file);
+    let total: f64 = agents.iter().map(|a| cost(cfg, a)).sum();
+    let c = &agents[0];
+    let moved = quota.and_then(|d| crate::quota::session_moved(d, &id(file))).unwrap_or_default();
+    format!(
+        "{:.8}  {}  {} s  {} {}  {} workers  ${total:.2}  coordinator {:.0}%  {moved}\n",
+        id(file), crate::state::rfc3339(c.started.min(c.ended)), (c.ended - c.started).max(0), c.model, c.effort, agents.len() - 1, share(cost(cfg, c), total)
+    )
+}
+
+/// The last sessions run in `repo`, one line each, or every agent of the session whose id starts with `session`.
+/// `projects` is Claude Code's transcript directory; `quota` holds what the statusline tap recorded per session.
+pub fn report(cfg: &Config, projects: &Path, repo: &Path, quota: Option<&Path>, session: Option<&str>) -> Result<String> {
+    let files = session_files(projects, repo);
+    match session {
+        Some(prefix) => {
+            let file = files.iter().rev().find(|f| id(f).starts_with(prefix)).with_context(|| format!("no session {prefix} in this repository"))?;
+            Ok(detail(cfg, file, quota))
+        }
+        None => Ok(files[files.len().saturating_sub(RECENT)..].iter().map(|f| summary(cfg, f, quota)).collect()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: &str, model: &str, usage: &str, second: u8) -> String {
+        format!(
+            r#"{{"type":"assistant","effort":"high","timestamp":"2026-11-23T20:00:{second:02}.500Z","message":{{"id":"{id}","model":"{model}","usage":{usage}}}}}"#
+        ) + "\n"
+    }
+
+    #[test]
+    fn a_session_reports_its_coordinator_and_workers_with_cost_shares() {
+        let cfg: Config = toml::from_str(crate::config::DEFAULTS).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("-work-my-repo");
+        let subagents = project.join("abcd1234-0000/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let cached = r#"{"input_tokens":0,"cache_read_input_tokens":1000000,"output_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000000}}"#;
+        let partial = r#"{"input_tokens":5,"output_tokens":1}"#;
+        let coordinator = record("m1", "claude-opus-5-5", partial, 0)
+            + &record("m1", "claude-opus-5-5", cached, 1)
+            + &record("m2", "<synthetic>", r#"{"input_tokens":0}"#, 9)
+            + "{\"type\":\"user\"}\nnot json\n";
+        std::fs::write(project.join("abcd1234-0000.jsonl"), coordinator).unwrap();
+        let worker = record("w1", "claude-sonnet-5-5", r#"{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000}"#, 3);
+        std::fs::write(subagents.join("agent-a1.jsonl"), worker).unwrap();
+        std::fs::write(subagents.join("agent-a1.meta.json"), r#"{"description":"Add the parser","agentType":"relay-worker"}"#).unwrap();
+
+        let report = |session| report(&cfg, home.path(), Path::new("/work/my.repo"), None, session);
+        // Opus: 1 M written for an hour (2 × $4) and 1 M cached ($0.20). Sonnet: $2 in, $2.50 written, $10 out.
+        assert_eq!(
+            report(Some("abcd")).unwrap(),
+            "coordinator  claude-opus-5-5 high  2 turns  0 in  1000000 written  1000000 cached  0 out  $8.20  36%  9 s\n\
+             Add the parser [relay-worker]  claude-sonnet-5-5 high  1 turns  1000000 in  1000000 written  0 cached  1000000 out  $14.50  64%  0 s\n"
+        );
+        assert_eq!(report(None).unwrap(), "abcd1234  2026-11-23T20:00:00Z  9 s  claude-opus-5-5 high  1 workers  $22.70  coordinator 36%  \n");
+        assert!(report(Some("ffff")).is_err());
+    }
+}

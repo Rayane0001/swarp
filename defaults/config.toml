@@ -24,6 +24,12 @@ agy_discover = true
 # agy model families never used: small models.
 agy_exclude = ["flash", "haiku"]
 
+# List prices in dollars per million tokens (input, cache read, output), by model family, for `relay usage`.
+[claude_prices]
+fable = [8.0, 0.2, 40.0]
+opus = [4.0, 0.2, 20.0]
+sonnet = [2.0, 0.1, 10.0]
+
 [[models]]
 id = "claude-opus"
 provider = "claude"

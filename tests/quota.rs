@@ -72,6 +72,8 @@ fn statusline_chains() {
     let v: serde_json::Value = serde_json::from_str(&cache).unwrap();
     assert!(v["at"].as_i64().unwrap() > 1_700_000_000);
     assert_eq!(v["rate_limits"]["five_hour"]["used_percentage"], 38);
+    let moved = quota::session_moved(&xdg.path().join("relay"), "00000000-0000-0000-0000-000000000000");
+    assert_eq!(moved.as_deref(), Some("5h 38% → 38%  7d 23% → 23%  $0.41 counted by Claude Code"));
     let o = statusline(xdg.path(), &[]);
     assert!(o.status.success());
     assert!(o.stdout.is_empty());

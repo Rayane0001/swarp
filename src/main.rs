@@ -19,8 +19,9 @@ enum Cmd {
     Work(WorkArgs),
     /// Delete a kept conversation, or all of them.
     Forget { session: String },
-    /// Tokens and time spent by workers in this repository, per model.
-    Usage,
+    /// Tokens and time spent by `relay work` workers in this repository, per model, then its last Claude Code
+    /// sessions; with a session id (or its start), every agent of that session.
+    Usage { session: Option<String> },
     /// Show quota per pool.
     Quota,
     /// Check agy still works through the egress filter (run after updating agy or claude).
@@ -44,11 +45,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
-    /// Install the coordinator skill for one host, or for every host found on PATH.
-    Install {
-        #[arg(value_enum)]
-        host: Option<Host>,
-    },
+    /// Install the coordinator skill, the worker subagent and the statusline tap for Claude Code.
+    Install,
 }
 
 #[derive(clap::Args)]
@@ -84,9 +82,12 @@ fn main() -> ExitCode {
             relay::worker::forget(&cfg, &p, &session);
             ExitCode::SUCCESS
         }),
-        Cmd::Usage => repo().map(|(p, _)| {
-            print!("{}", usage(&p));
-            ExitCode::SUCCESS
+        Cmd::Usage { session } => repo().and_then(|(p, cfg)| {
+            let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
+            let quota = relay::quota::cache_dir();
+            let sessions = relay::transcript::report(&cfg, &home.join(".claude/projects"), &p.repo, quota.as_deref(), session.as_deref())?;
+            print!("{}{sessions}", if session.is_none() { usage(&p) } else { String::new() });
+            Ok(ExitCode::SUCCESS)
         }),
         Cmd::Quota => repo().map(|(_, mut cfg)| {
             relay::quota::add_agy_models(&mut cfg);
@@ -106,7 +107,7 @@ fn main() -> ExitCode {
             statusline(chain.as_deref());
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Host { cmd: HostCmd::Install { host } } => host_install(host),
+        Cmd::Host { cmd: HostCmd::Install } => host_install(),
     };
     res.unwrap_or_else(|e| {
         eprintln!("{e:#}");
@@ -205,23 +206,16 @@ fn statusline(chain: Option<&str>) {
         }
         let _ = child.wait();
     }
+    if let Some(advice) = relay::quota::clear_advice(&input) {
+        println!("{advice}");
+    }
 }
 
-fn host_install(host: Option<Host>) -> anyhow::Result<ExitCode> {
+fn host_install() -> anyhow::Result<ExitCode> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
-    let hosts: Vec<Host> = match host {
-        Some(h) => vec![h],
-        None => [(Host::Claude, "claude"), (Host::Agy, "agy")]
-            .into_iter()
-            .filter(|(_, bin)| relay::host::on_path(bin))
-            .map(|(h, _)| h)
-            .collect(),
-    };
-    anyhow::ensure!(!hosts.is_empty(), "neither claude nor agy found on PATH");
-    for h in hosts {
-        for path in relay::host::install(h, &home)? {
-            println!("{}", path.display());
-        }
+    anyhow::ensure!(relay::host::on_path("claude"), "claude not found on PATH");
+    for path in relay::host::install(&home)? {
+        println!("{}", path.display());
     }
     Ok(ExitCode::SUCCESS)
 }

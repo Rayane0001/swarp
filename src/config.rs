@@ -38,6 +38,8 @@ pub struct Config {
     /// agy model families never used: any whose id contains one of these.
     #[serde(default)]
     pub agy_exclude: Vec<String>,
+    /// Dollars per million tokens (input, cache read, output) per Claude model family: prices `relay usage` applies.
+    pub claude_prices: std::collections::BTreeMap<String, [f64; 3]>,
     #[serde(default)]
     pub fake_command: Option<String>,
     #[serde(default)]

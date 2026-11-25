@@ -7,4 +7,5 @@ pub mod proxy;
 pub mod quota;
 pub mod router;
 pub mod state;
+pub mod transcript;
 pub mod worker;

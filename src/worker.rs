@@ -177,7 +177,7 @@ pub fn forget(cfg: &Config, p: &Paths, id: &str) {
     write_sessions(p, &kept.into_iter().filter(|s| !targets.contains(s)).collect::<Vec<_>>());
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
         && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })

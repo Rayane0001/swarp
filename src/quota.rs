@@ -10,6 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const AGY_TTL_S: i64 = 300;
 const MODELS_TTL_S: i64 = 24 * 3600;
 const CLAUDE_TTL_S: i64 = 6 * 3600;
+/// Context size past which the statusline advises `/clear`: every request re-reads the whole context, and past this
+/// size most of it is history of earlier tasks.
+const CLEAR_AFTER_COMPACTIONS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
@@ -89,32 +92,42 @@ pub fn parse_agy_usage(json: &str) -> HashMap<String, Vec<Window>> {
     out
 }
 
+/// The `"5h"` and `"7d"` windows of a Claude `rate_limits` object.
+fn claude_windows(limits: &Value) -> Vec<Window> {
+    [("five_hour", "5h"), ("seven_day", "7d")]
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let entry = limits.get(key)?.as_object()?;
+            let used = entry.get("used_percentage").and_then(Value::as_f64).filter(|f| f.is_finite());
+            Some(Window {
+                name: name.to_string(),
+                left: used.map(|u| (1.0 - u / 100.0).clamp(0.0, 1.0)),
+                resets_at: entry.get("resets_at").and_then(parse_resets_at),
+            })
+        })
+        .collect()
+}
+
 /// Parses Claude statusline JSON (raw or cached) into `"5h"` / `"7d"` windows.
 pub fn parse_claude_cache(json: &str) -> Vec<Window> {
-    let Ok(val) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let Some(limits) = val.get("rate_limits").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (key, name) in [("five_hour", "5h"), ("seven_day", "7d")] {
-        let Some(entry) = limits.get(key).and_then(Value::as_object) else {
-            continue;
-        };
-        let left = entry
-            .get("used_percentage")
-            .and_then(Value::as_f64)
-            .filter(|f| f.is_finite())
-            .map(|used| (1.0 - used / 100.0).clamp(0.0, 1.0));
-        let resets_at = entry.get("resets_at").and_then(parse_resets_at);
-        out.push(Window {
-            name: name.to_string(),
-            left,
-            resets_at,
-        });
-    }
-    out
+    serde_json::from_str::<Value>(json).map_or_else(|_| Vec::new(), |v| claude_windows(&v["rate_limits"]))
+}
+
+/// What the statuslines of session `id` recorded in `dir`: how far each Claude window moved between the first and
+/// the latest, and the cost Claude Code counted. The windows are shared: sessions running at the same time move
+/// them together.
+pub fn session_moved(dir: &Path, id: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join("sessions").join(format!("{id}.json"))).ok()?;
+    let seen: Value = serde_json::from_str(&raw).ok()?;
+    let used = |w: &Window| w.left.map_or("?".into(), |l| format!("{:.0}%", (1.0 - l) * 100.0));
+    let last = claude_windows(&seen["last"]);
+    let moved = claude_windows(&seen["first"]).into_iter().filter_map(|a| {
+        let b = last.iter().find(|b| b.name == a.name)?;
+        let reset = if a.resets_at == b.resets_at { "" } else { " after a reset" };
+        Some(format!("{} {} → {}{reset}", a.name, used(&a), used(b)))
+    });
+    let cost = seen["cost"].as_f64().map(|c| format!("${c:.2} counted by Claude Code"));
+    Some(moved.chain(cost).collect::<Vec<_>>().join("  "))
 }
 
 /// Reads the Claude statusline cache in `dir`; returns empty if missing, invalid, or older than 6 h.
@@ -150,7 +163,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Caches `rate_limits` and `at` from Claude statusline stdin; ignores all errors.
+/// Caches `rate_limits` and `at` from Claude statusline stdin, and per session its first and latest limits and its
+/// cost; ignores all errors.
 pub fn record_claude_statusline(raw: &[u8]) {
     let Ok(val) = serde_json::from_slice::<Value>(raw) else {
         return;
@@ -164,6 +178,8 @@ pub fn record_claude_statusline(raw: &[u8]) {
     let Some(dir) = cache_dir() else {
         return;
     };
+    let cached = std::fs::read_to_string(dir.join("claude-usage.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let rate_limits = &no_older(cached.as_ref().map_or(&Value::Null, |c| &c["rate_limits"]), rate_limits);
     let payload = serde_json::json!({
         "at": crate::state::now(),
         "rate_limits": rate_limits,
@@ -171,6 +187,38 @@ pub fn record_claude_statusline(raw: &[u8]) {
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = write_atomic(&dir.join("claude-usage.json"), &bytes);
     }
+    if let Some(id) = val["session_id"].as_str().filter(|s| crate::worker::is_uuid(s)) {
+        let path = dir.join("sessions").join(format!("{id}.json"));
+        let known = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let seen: Value = known.unwrap_or_else(|| serde_json::json!({"first": rate_limits}));
+        let now = serde_json::json!({"first": seen["first"], "last": rate_limits, "cost": val["cost"]["total_cost_usd"]});
+        if seen != now {
+            let _ = write_atomic(&path, now.to_string().as_bytes());
+        }
+    }
+}
+
+/// A red statusline line advising `/clear` once the session has compacted [`CLEAR_AFTER_COMPACTIONS`] times: past
+/// that, it works from summaries of summaries and still re-reads them every turn.
+pub fn clear_advice(raw: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    let transcript = std::fs::read_to_string(val["transcript_path"].as_str()?).ok()?;
+    // Unescaped quotes match only compaction records, never the same text quoted inside a message.
+    let compactions = transcript.matches(r#""subtype":"compact_boundary""#).count();
+    (compactions >= CLEAR_AFTER_COMPACTIONS).then(|| format!("\x1b[1;31m{compactions} compactions: /clear before the next task\x1b[0m"))
+}
+
+/// `new` limits, except windows that `cached` shows further used before the same reset: a newly started session
+/// reports the limits it last saw, which can be hours old.
+fn no_older(cached: &Value, new: &Value) -> Value {
+    let mut out = new.clone();
+    for key in ["five_hour", "seven_day"] {
+        let (c, n) = (&cached[key], &new[key]);
+        if c["resets_at"] == n["resets_at"] && c["used_percentage"].as_f64() > n["used_percentage"].as_f64() {
+            out[key] = c.clone();
+        }
+    }
+    out
 }
 
 /// Runs `agy <args>` through the egress filter and returns its stdout, or `None` on any failure.
@@ -327,6 +375,29 @@ mod tests {
         q.insert("z-pool".into(), vec![w]);
         q.insert("a-pool".into(), vec![]);
         assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left (resets 01:00)  [vendor]\n");
+    }
+
+    #[test]
+    fn clear_is_advised_only_after_enough_compactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let line = || serde_json::json!({"transcript_path": path}).to_string();
+        let boundary = r#"{"type":"system","subtype":"compact_boundary"}"#;
+        let quoted = serde_json::json!({"type": "user", "content": boundary}).to_string();
+        std::fs::write(&path, format!("{boundary}\n{quoted}\n")).unwrap();
+        assert_eq!(clear_advice(line().as_bytes()), None);
+        std::fs::write(&path, format!("{boundary}\n{quoted}\n{boundary}\n")).unwrap();
+        assert_eq!(clear_advice(line().as_bytes()).as_deref(), Some("\x1b[1;31m2 compactions: /clear before the next task\x1b[0m"));
+        assert_eq!(clear_advice(b"{}"), None);
+    }
+
+    #[test]
+    fn a_stale_window_never_replaces_a_more_used_one_before_the_same_reset() {
+        let w = |used: f64, reset: i64| serde_json::json!({"used_percentage": used, "resets_at": reset});
+        let cached = serde_json::json!({"five_hour": w(56.0, 100), "seven_day": w(8.0, 900)});
+        let new = serde_json::json!({"five_hour": w(4.0, 100), "seven_day": w(1.0, 1600)});
+        assert_eq!(no_older(&cached, &new), serde_json::json!({"five_hour": w(56.0, 100), "seven_day": w(1.0, 1600)}));
+        assert_eq!(no_older(&Value::Null, &new), new);
     }
 
     #[test]
