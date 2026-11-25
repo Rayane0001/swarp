@@ -4,6 +4,7 @@
   bench.py run TASK REP [ARM...]   runs the candidate arms, or those named, on TASK (tasks.toml) and appends one row per run to
                           results.jsonl
   bench.py resume RUN       continues a run cut short, from its saved diff and conversation
+  bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
@@ -164,22 +165,33 @@ def result(stdout):
 
 
 def converse(cmd, wt, env, t, run_id, fill):
-    """Runs `cmd` with its prompt sent as a message, then `inject.prompt` sent `inject.after` seconds later while the
-    agent works, as an owner adds instructions mid-task; returns its events as one JSON list."""
+    """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
+    mid-task, as in real use: `bench.py say RUN TEXT` any time, or the task's `inject` prompt `inject.after` seconds in.
+    Input closes once a turn ends with nothing left to send. Returns the run's events as one JSON list."""
     prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
     cmd[cmd.index("json")] = "stream-json"
     msg = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
-    events = WORK / f"{run_id}.events.jsonl"  # a file, not a pipe: the run must never block on unread output
-    with events.open("w") as out:
+    events, inbox = WORK / f"{run_id}.events.jsonl", WORK / f"{run_id}.inbox"
+    inbox.mkdir(exist_ok=True)
+    pending = [(t["inject"]["after"], t["inject"]["prompt"].format(**fill))] if "inject" in t else []
+    t0, turns_at_send = time.monotonic(), 0
+    with events.open("w") as out:  # a file, not a pipe: the run must never block on unread output
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE, stdout=out, text=True)
-        try:
-            p.stdin.write(msg(prompt)); p.stdin.flush()
-            time.sleep(t["inject"]["after"])
-            p.stdin.write(msg(t["inject"]["prompt"].format(**fill))); p.stdin.close()
-            p.wait(timeout=t.get("timeout", TIMEOUT_S))
-        except subprocess.TimeoutExpired:
-            p.kill()
-            raise
+        p.stdin.write(msg(prompt)); p.stdin.flush()
+        while p.poll() is None and not p.stdin.closed:
+            time.sleep(2)
+            if time.monotonic() - t0 > t.get("timeout", TIMEOUT_S):
+                p.kill()
+                raise subprocess.TimeoutExpired(cmd, t.get("timeout", TIMEOUT_S))
+            for f in sorted(inbox.glob("*.txt")):
+                pending.append((0, f.read_text())); f.unlink()
+            turns = events.read_text().count('"type":"result"')
+            for item in [x for x in pending if time.monotonic() - t0 >= x[0]]:
+                p.stdin.write(msg(item[1])); p.stdin.flush(); pending.remove(item); turns_at_send = turns
+            if turns > turns_at_send and not pending:
+                p.stdin.close()
+        p.wait()
+    shutil.rmtree(inbox)
     return json.dumps([json.loads(l) for l in events.read_text().splitlines() if l.startswith("{")])
 
 
@@ -209,11 +221,7 @@ def run_arm(name, arm, rep, resumed=None):
         # project's own switches keep a run's data and services apart from the owner's and from the other runs.
         fill = {"data": f"{wt}-data", "port": 17800 + list(ARMS).index(arm)}
         env = {**os.environ, **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
-        if "inject" in t:
-            stdout = converse(cmd, wt, env, t, run_id, fill)
-        else:
-            stdout = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=t.get("timeout", TIMEOUT_S),
-                                    stdin=subprocess.DEVNULL).stdout
+        stdout = converse(cmd, wt, env, t, run_id, fill)
         (WORK / f"{run_id}.json").write_text(stdout)
         res, error = result(stdout), None
     except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
@@ -356,6 +364,8 @@ if __name__ == "__main__":
         case ["resume", run_id]:
             r = next(r for r in rows() if r["id"] == run_id)
             run_arm(r["task"], r["arm"], r["rep"], resumed=r)
+        case ["say", run_id, *words]:
+            (WORK / f"{run_id}.inbox" / f"{time.time_ns()}.txt").write_text(" ".join(words))
         case ["judge", name]:
             judge(name)
         case ["report"]:
