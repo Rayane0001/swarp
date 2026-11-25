@@ -163,6 +163,26 @@ def result(stdout):
     return next((e for e in reversed(val) if e.get("type") == "result"), {}) if isinstance(val, list) else val
 
 
+def converse(cmd, wt, env, t, run_id, fill):
+    """Runs `cmd` with its prompt sent as a message, then `inject.prompt` sent `inject.after` seconds later while the
+    agent works, as an owner adds instructions mid-task; returns its events as one JSON list."""
+    prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
+    cmd[cmd.index("json")] = "stream-json"
+    msg = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+    events = WORK / f"{run_id}.events.jsonl"  # a file, not a pipe: the run must never block on unread output
+    with events.open("w") as out:
+        p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE, stdout=out, text=True)
+        try:
+            p.stdin.write(msg(prompt)); p.stdin.flush()
+            time.sleep(t["inject"]["after"])
+            p.stdin.write(msg(t["inject"]["prompt"].format(**fill))); p.stdin.close()
+            p.wait(timeout=t.get("timeout", TIMEOUT_S))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            raise
+    return json.dumps([json.loads(l) for l in events.read_text().splitlines() if l.startswith("{")])
+
+
 def run_arm(name, arm, rep, resumed=None):
     """Runs one arm on a fresh copy; with `resumed`, an earlier row of it cut short, its copy is rebuilt from the saved
     diff and its conversation continued, and the row is replaced with both parts added together."""
@@ -189,9 +209,13 @@ def run_arm(name, arm, rep, resumed=None):
         # project's own switches keep a run's data and services apart from the owner's and from the other runs.
         fill = {"data": f"{wt}-data", "port": 17800 + list(ARMS).index(arm)}
         env = {**os.environ, **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
-        p = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=TIMEOUT_S, stdin=subprocess.DEVNULL)
-        (WORK / f"{run_id}.json").write_text(p.stdout)
-        res, error = result(p.stdout), None
+        if "inject" in t:
+            stdout = converse(cmd, wt, env, t, run_id, fill)
+        else:
+            stdout = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, timeout=t.get("timeout", TIMEOUT_S),
+                                    stdin=subprocess.DEVNULL).stdout
+        (WORK / f"{run_id}.json").write_text(stdout)
+        res, error = result(stdout), None
     except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         res, error = {}, str(e)[:300]
     seconds = time.monotonic() - t0
