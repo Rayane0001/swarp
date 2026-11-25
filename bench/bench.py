@@ -219,8 +219,8 @@ def rows():
 
 
 def judge(name):
-    t, all_rows = task(name), rows()
-    runs = [r for r in all_rows if r["task"] == name]
+    t = task(name)
+    runs = [r for r in rows() if r["task"] == name]
     if not runs:
         sys.exit(f"no runs of {name} to judge")
     random.shuffle(runs)
@@ -247,6 +247,7 @@ def judge(name):
     out = result(p.stdout)
     # The judge may write "Implementation A" for label A.
     scores = {s["label"].split()[-1]: s for s in out["structured_output"]["scores"]}
+    all_rows = rows()  # re-read: runs that finished while the judge was scoring must not be lost
     for r in all_rows:
         if r["id"] in labels and labels[r["id"]] in scores:
             r.setdefault("judges", []).append(scores[labels[r["id"]]])
