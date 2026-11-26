@@ -26,6 +26,7 @@ ARMS = {
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
     "agents": ("Use relay, and run every worker with `relay work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
     "relay": ("Use relay.", False),
+    "relay-speed": ("Use relay in speed mode.", False),
     # One agent alone with the goals and working rules relay gives its coordinator and workers, so that relay's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
