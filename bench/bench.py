@@ -168,7 +168,8 @@ def result(stdout):
 def converse(cmd, wt, env, t, run_id, fill):
     """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
     mid-task, as in real use: `bench.py say RUN TEXT` any time, or the task's `inject` prompt `inject.after` seconds in.
-    Input closes once a turn ends with nothing left to send. Returns the run's events as one JSON list."""
+    Input closes once a turn ends with nothing left to send and no background task running: a session whose input
+    closed stops its workers ten minutes later. Returns the run's events as one JSON list."""
     prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
     cmd[cmd.index("json")] = "stream-json"
     msg = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
@@ -186,10 +187,12 @@ def converse(cmd, wt, env, t, run_id, fill):
                 raise subprocess.TimeoutExpired(cmd, t.get("timeout", TIMEOUT_S))
             for f in sorted(inbox.glob("*.txt")):
                 pending.append((0, f.read_text())); f.unlink()
-            turns = events.read_text().count('"type":"result"')
+            log = events.read_text()
+            turns = log.count('"type":"result"')
+            busy = re.findall(r'"background_tasks_changed","tasks":\[(.)', log)[-1:] not in ([], ["]"])
             for item in [x for x in pending if time.monotonic() - t0 >= x[0]]:
                 p.stdin.write(msg(item[1])); p.stdin.flush(); pending.remove(item); turns_at_send = turns
-            if turns > turns_at_send and not pending:
+            if turns > turns_at_send and not pending and not busy:
                 p.stdin.close()
         p.wait()
     shutil.rmtree(inbox)
