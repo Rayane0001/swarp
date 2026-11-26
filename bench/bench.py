@@ -195,6 +195,23 @@ def converse(cmd, wt, env, t, run_id, fill):
     return json.dumps([json.loads(l) for l in events.read_text().splitlines() if l.startswith("{")])
 
 
+def apply_saved(wt, run_id):
+    """Applies a run's saved diff to a fresh copy. Diffs saved before the bench kept binaries list those files
+    without content: the ones a known generator makes are made again, and any other is an error."""
+    if not (patch := (WORK / f"{run_id}.patch").read_text()):
+        return
+    lost = re.findall(r"^Binary files /dev/null and b/(\S+) differ$", patch, re.M)
+    subprocess.run(["git", "apply", "--index", *(f"--exclude={f}" for f in lost), "-"], cwd=wt, input=patch, text=True, check=True)
+    if any(f.endswith("gradle-wrapper.jar") for f in lost):
+        sh("curl -fsSL -o src-tauri/gen/android/gradle/wrapper/gradle-wrapper.jar "
+           "https://raw.githubusercontent.com/gradle/gradle/v9.6.1/gradle/wrapper/gradle-wrapper.jar", wt)
+    if any("/mipmap-" in f for f in lost):
+        sh("npm install --no-audit --no-fund -s && npx tauri icon src-tauri/icons/icon.png", wt)
+    missing = [f for f in lost if not (wt / f).exists()]
+    assert not missing, f"cannot rebuild {missing}"
+    git(wt, "add", "-A")
+
+
 def run_arm(name, arm, rep, resumed=None):
     """Runs one arm on a fresh copy; with `resumed`, an earlier row of it cut short, its copy is rebuilt from the saved
     diff and its conversation continued, and the row is replaced with both parts added together."""
@@ -210,10 +227,13 @@ def run_arm(name, arm, rep, resumed=None):
     cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "high", "--output-format", "json",
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
     if prior:
+        # The prior run's code is the starting point, so it belongs to the base, not to this run's diff.
+        apply_saved(wt, prior["id"])
+        commit(wt, f"{prior['id']} as left")
+        base = git(wt, "rev-parse", "HEAD").strip()
         cmd[3:3] = ["--resume", prior["session"]]
     if resumed:
-        if (patch := (WORK / f"{run_id}.patch").read_text()):
-            subprocess.run(["git", "apply", "--index", "-"], cwd=wt, input=patch, text=True, check=True)
+        apply_saved(wt, run_id)
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
     try:
