@@ -138,7 +138,7 @@ def measure(t, wt, base):
     untouched = all((wt / f).exists() and (wt / f).read_text() == git(t["repo"], "show", f"{t['commit']}:{f}") for f in t["tests"])
     git(wt, "add", "-A")
     scope = ["--", ".", *(f":(exclude){f}" for f in t["tests"]), ":(exclude)relay.toml"]
-    patch = git(wt, "diff", "--cached", base, *scope)
+    patch = git(wt, "diff", "--cached", "--binary", base, *scope)
     stat = git(wt, "diff", "--cached", "--shortstat", base, *scope)
     changed = [wt / f for f in git(wt, "diff", "--cached", "--name-only", base, *scope).split()]
     count = lambda word: int(m[1]) if (m := re.search(rf"(\d+) {word}", stat)) else 0
