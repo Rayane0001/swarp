@@ -168,8 +168,7 @@ def result(stdout):
 def converse(cmd, wt, env, t, run_id, fill):
     """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
     mid-task, as in real use: `bench.py say RUN TEXT` any time, or the task's `inject` prompt `inject.after` seconds in.
-    Input closes once a turn ends with nothing left to send and no background task running: a session whose input
-    closed stops its workers ten minutes later. Returns the run's events as one JSON list."""
+    Input closes once a turn ends with nothing left to send and no background task running. Returns the run's events as one JSON list."""
     prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
     cmd[cmd.index("json")] = "stream-json"
     msg = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
@@ -244,7 +243,10 @@ def run_arm(name, arm, rep, resumed=None):
         # `env` values may name `{data}`, a throwaway folder beside the copy, and `{port}`, one free per arm, so that a
         # project's own switches keep a run's data and services apart from the owner's and from the other runs.
         fill = {"data": f"{wt}-data", "port": 17800 + list(ARMS).index(arm)}
-        env = {**os.environ, **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
+        # Headless Claude Code stops background tasks ten minutes after the last turn; attended use, which the bench
+        # stands for, never does.
+        env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
+               **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
         stdout = converse(cmd, wt, env, t, run_id, fill)
         (WORK / f"{run_id}.json").write_text(stdout)
         res, error = result(stdout), None
