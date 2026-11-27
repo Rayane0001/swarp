@@ -1,11 +1,10 @@
-//! Coordinator skill, worker subagent and statusline installation (`relay host install`).
+//! Skill and statusline installation (`relay host install`).
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const SKILL: &str = include_str!("../skills/relay.md");
-const WORKER: &str = include_str!("../skills/worker.md");
 /// Skills of earlier versions, removed on install.
 const OLD_SKILLS: [&str; 3] = ["relay-plan", "relay-run", "relay-status"];
 
@@ -92,21 +91,20 @@ fn install_claude_settings(home: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(settings_path))
 }
 
-/// Installs the coordinator skill, the worker subagent and the statusline tap for Claude Code under `home`.
+/// Installs the skill and the statusline tap for Claude Code under `home`.
 pub fn install(home: &Path) -> Result<Vec<PathBuf>> {
     let claude = home.join(".claude");
     for old in OLD_SKILLS {
         let _ = std::fs::remove_dir_all(claude.join("skills").join(old));
     }
-    // Earlier versions also installed the skill for agy coordinators.
+    // Earlier versions also installed the skill for agy coordinators, and a worker subagent the skill no longer starts.
     let _ = std::fs::remove_dir_all(home.join(".gemini/config/skills/relay"));
-    let mut written = Vec::new();
-    for (path, text) in [(claude.join("skills/relay/SKILL.md"), SKILL), (claude.join("agents/relay-worker.md"), WORKER)] {
-        let dir = path.parent().expect("a file under .claude");
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        std::fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
-        written.push(path);
-    }
+    let _ = std::fs::remove_file(claude.join("agents/relay-worker.md"));
+    let skill = claude.join("skills/relay/SKILL.md");
+    let dir = skill.parent().expect("a file under .claude");
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::write(&skill, SKILL).with_context(|| format!("cannot write {}", skill.display()))?;
+    let mut written = vec![skill];
     written.extend(install_claude_settings(home)?);
     Ok(written)
 }

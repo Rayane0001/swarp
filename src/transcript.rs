@@ -5,7 +5,7 @@
 use crate::config::Config;
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,9 @@ struct Agent {
     ended: i64,
 }
 
-fn read_agent(path: &Path, name: String) -> Agent {
+/// `counted` holds the messages of the agents read before: a fork's transcript opens with a copy of the message that
+/// started it.
+fn read_agent(path: &Path, name: String, counted: &mut HashSet<String>) -> Agent {
     let mut a = Agent { name, started: i64::MAX, ..Default::default() };
     let Ok(file) = std::fs::File::open(path) else { return a };
     // A message is logged once per content block: the last record of an id holds its usage.
@@ -32,7 +34,7 @@ fn read_agent(path: &Path, name: String) -> Agent {
     let lines = BufReader::new(file).lines().map_while(Result::ok).filter(|l| l.contains(r#""type":"assistant""#));
     for r in lines.filter_map(|l| serde_json::from_str::<Value>(&l).ok()).filter(|r| r["type"] == "assistant") {
         let (m, u) = (&r["message"], &r["message"]["usage"]);
-        let Some(id) = m["id"].as_str() else { continue };
+        let Some(id) = m["id"].as_str().filter(|id| !counted.contains(*id)) else { continue };
         let n = |v: &Value| v.as_u64().unwrap_or(0);
         let writes = match &u["cache_creation"] {
             Value::Object(c) => [n(&c["ephemeral_5m_input_tokens"]), n(&c["ephemeral_1h_input_tokens"])],
@@ -50,16 +52,19 @@ fn read_agent(path: &Path, name: String) -> Agent {
         }
     }
     a.turns = messages.len();
-    for m in messages.values() {
+    for (id, m) in messages {
         for (total, t) in a.tokens.iter_mut().zip(m) {
             *total += t;
         }
+        counted.insert(id);
     }
     a
 }
 
 /// The coordinator first, then its workers in the order they started.
 fn read_session(file: &Path) -> Vec<Agent> {
+    let mut counted = HashSet::new();
+    let mut agents = vec![read_agent(file, "coordinator".into(), &mut counted)];
     let mut workers: Vec<Agent> = std::fs::read_dir(file.with_extension("").join("subagents"))
         .into_iter()
         .flatten()
@@ -69,11 +74,10 @@ fn read_session(file: &Path) -> Vec<Agent> {
             let meta = std::fs::read_to_string(p.with_extension("meta.json")).unwrap_or_default();
             let meta: Value = serde_json::from_str(&meta).unwrap_or_default();
             let field = |k: &str| meta[k].as_str().unwrap_or("?").to_string();
-            read_agent(&p, format!("{} [{}]", field("description"), field("agentType")))
+            read_agent(&p, format!("{} [{}]", field("description"), field("agentType")), &mut counted)
         })
         .collect();
     workers.sort_by_key(|a| a.started);
-    let mut agents = vec![read_agent(file, "coordinator".into())];
     agents.extend(workers);
     agents
 }
@@ -179,7 +183,8 @@ mod tests {
             + &record("m2", "<synthetic>", r#"{"input_tokens":0}"#, 9)
             + "{\"type\":\"user\"}\nnot json\n";
         std::fs::write(project.join("abcd1234-0000.jsonl"), coordinator).unwrap();
-        let worker = record("w1", "claude-sonnet-5-5", r#"{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000}"#, 3);
+        // The worker is a fork: its transcript opens with the coordinator's message, which must count once.
+        let worker = record("m1", "claude-opus-5-5", cached, 1) + &record("w1", "claude-sonnet-5-5", r#"{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000}"#, 3);
         std::fs::write(subagents.join("agent-a1.jsonl"), worker).unwrap();
         std::fs::write(subagents.join("agent-a1.meta.json"), r#"{"description":"Add the parser","agentType":"relay-worker"}"#).unwrap();
 

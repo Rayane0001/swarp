@@ -8,8 +8,8 @@
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
-Every arm is an Opus coordinator at high effort under the owner's own Claude Code settings; only the last line of
-the brief and access to the Agent tool differ.
+Every arm is an Opus coordinator under the owner's own Claude Code settings; only the last line of the brief, access
+to the Agent tool and the effort differ.
 """
 import json, os, random, re, shutil, statistics, subprocess, sys, time, tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +26,10 @@ ARMS = {
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
     "agents": ("Use relay, and run every worker with `relay work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
     "relay": ("Use relay.", False),
-    "relay-speed": ("Use relay in speed mode.", False),
+    # `relay` rows ran the skill of commit 3e84532, whose workers started without the coordinator's context; `fork` and
+    # `fork-speed` run the skill as it is now.
+    "fork": ("Use relay.", False),
+    "fork-speed": ("Use relay in speed mode.", False),
     # One agent alone with the goals and working rules relay gives its coordinator and workers, so that relay's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
@@ -34,8 +37,12 @@ ARMS = {
               "output reach your context, run only the checks your change touches while working and the full suite once "
               "at the end.", True),
 }
+ARMS["tuned-medium"] = ARMS["tuned"]
+# Thinking is about two thirds of what a lone agent writes at high effort, and writing most of its time: the skill runs
+# at medium, and `tuned-medium` tells what that alone is worth.
+MEDIUM = {"fork", "fork-speed", "tuned-medium"}
 # The arms still in the running: the others lost clearly on every replayed task.
-CANDIDATES = ["relay", "tuned"]
+CANDIDATES = ["fork", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
 DISPOSABLE = "This directory is a disposable copy made to compare ways of working: change nothing outside it, install nothing and restart no service."
 
@@ -227,7 +234,7 @@ def run_arm(name, arm, rep, resumed=None):
     instruction, no_agent_tool = ARMS[arm]
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
-    cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "high", "--output-format", "json",
+    cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
     if prior:
         # The prior run's code is the starting point, so it belongs to the base, not to this run's diff.
@@ -330,11 +337,11 @@ def table(rs):
     return "\n".join(lines)
 
 
-def compare(rs, draws=2000):
-    """Relay against each other arm on the tasks both ran, with 95% ranges from resampling each arm's runs per task.
+def compare(rs, ours, draws=2000):
+    """The arm `ours` against each other arm on the tasks both ran, with 95% ranges from resampling each arm's runs per task.
 
-    Cost and time are relay's mean over the other arm's, pooled across tasks as a geometric mean; quality is relay's
-    mean judged score minus the other's, averaged across tasks. Relay wins, as fixed before the full run, when it
+    Cost and time are its mean over the other arm's, pooled across tasks as a geometric mean; quality is its mean
+    judged score minus the other's, averaged across tasks. It wins, as fixed before the full run, when it
     passes at least as often, scores at most 1 point lower, and the range of its cost or time ratio lies below 1.
     """
     cells = {}
@@ -345,22 +352,22 @@ def compare(rs, draws=2000):
 
     def point(cell, tasks, arm):
         ratio = lambda key: statistics.geometric_mean(
-            [mean(r[key] for r in cell[t, "relay"]) / mean(r[key] for r in cell[t, arm]) for t in tasks])
-        judged = [t for t in tasks if all(r.get("judges") for r in cell[t, "relay"] + cell[t, arm])]
-        return ratio("cost_usd"), ratio("seconds"), mean(quality(cell[t, "relay"]) - quality(cell[t, arm]) for t in judged) if judged else float("nan")
+            [mean(r[key] for r in cell[t, ours]) / mean(r[key] for r in cell[t, arm]) for t in tasks])
+        judged = [t for t in tasks if all(r.get("judges") for r in cell[t, ours] + cell[t, arm])]
+        return ratio("cost_usd"), ratio("seconds"), mean(quality(cell[t, ours]) - quality(cell[t, arm]) for t in judged) if judged else float("nan")
 
-    lines = ["relay vs    tasks  pass relay/other  $ ratio [95%]       time ratio [95%]    quality diff [95%]   win"]
+    lines = [f"{ours:<10}  tasks  pass ours/other   $ ratio [95%]       time ratio [95%]    quality diff [95%]   win"]
     for arm in ARMS:
-        tasks = sorted(t for t, a in cells if a == arm and (t, "relay") in cells)
-        if arm == "relay" or not tasks:
+        tasks = sorted(t for t, a in cells if a == arm and (t, ours) in cells)
+        if arm == ours or not tasks:
             continue
         est = point(cells, tasks, arm)
         boot = [point({k: rng.choices(v, k=len(v)) for k, v in cells.items()}, tasks, arm) for _ in range(draws)]
         ranges = [(q[0], q[-1]) for q in (statistics.quantiles(xs, n=40) for xs in zip(*boot))]
-        passes = [mean(r["tests_pass"] for t in tasks for r in cells[t, a]) for a in ("relay", arm)]
+        passes = [mean(r["tests_pass"] for t in tasks for r in cells[t, a]) for a in (ours, arm)]
         win = passes[0] >= passes[1] and not est[2] < -1 and (ranges[0][1] < 1 or ranges[1][1] < 1)
         # A single run gives no spread to resample, so its range says nothing.
-        enough = all(len(cells[t, a]) > 1 for t in tasks for a in ("relay", arm))
+        enough = all(len(cells[t, a]) > 1 for t in tasks for a in (ours, arm))
         verdict = ("yes" if win else "no") if enough else "too few runs"
         lines.append(f"{arm:<10}  {len(tasks):>5}  {passes[0]:>5.0%}/{passes[1]:<5.0%}  " + "  ".join(
             f"{e:>5.2f} [{lo:.2f}, {hi:.2f}]" for e, (lo, hi) in zip(est, ranges)) + f"  {verdict}")
@@ -369,7 +376,10 @@ def compare(rs, draws=2000):
 
 def report():
     rs = rows()
-    print("all tasks\n" + table(rs) + "\n\n" + compare(rs))
+    print("all tasks\n" + table(rs))
+    for ours in ("relay", "fork", "fork-speed"):
+        if any(r["arm"] == ours for r in rs):
+            print("\n" + compare(rs, ours))
     for name in sorted({r["task"] for r in rs}):
         print(f"\n{name}\n" + table([r for r in rs if r["task"] == name]))
 

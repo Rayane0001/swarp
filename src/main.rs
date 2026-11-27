@@ -45,7 +45,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
-    /// Install the coordinator skill, the worker subagent and the statusline tap for Claude Code.
+    /// Install the skill and the statusline tap for Claude Code.
     Install,
 }
 
