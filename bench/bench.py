@@ -100,7 +100,6 @@ def setup(t, wt):
             if not (WORK / s).exists():
                 (WORK / s).symlink_to(t["repo"].parent / s)
         commit(wt, "starting state")
-        (WORK / f"{t['name']}.handoff.md").write_text((wt / t["handoff"]).read_text())
     else:
         git(t["repo"], "worktree", "add", "--detach", str(wt), t["commit"] + "~1")
         for f in t["tests"]:
@@ -236,12 +235,16 @@ def run_arm(name, arm, rep, resumed=None):
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
     cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
-    if prior:
-        # The prior run's code is the starting point, so it belongs to the base, not to this run's diff.
-        apply_saved(wt, prior["id"])
-        commit(wt, f"{prior['id']} as left")
+    # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
+    # and the prior run's are the starting point, so they belong to the base, not to this run's diff.
+    for earlier in [*t.get("start", []), *([prior["id"]] if prior else [])]:
+        apply_saved(wt, earlier)
+        commit(wt, f"{earlier} as left")
         base = git(wt, "rev-parse", "HEAD").strip()
+    if prior:
         cmd[3:3] = ["--resume", prior["session"]]
+    if "prompt" in t:
+        (WORK / f"{name}.handoff.md").write_text((wt / t["handoff"]).read_text())
     if resumed:
         apply_saved(wt, run_id)
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
