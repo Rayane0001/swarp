@@ -37,10 +37,10 @@ ARMS = {
               "output reach your context, run only the checks your change touches while working and the full suite once "
               "at the end.", True),
 }
-ARMS["tuned-medium"] = ARMS["tuned"]
-# Thinking is about two thirds of what a lone agent writes at high effort, and writing most of its time: the skill runs
-# at medium, and `tuned-medium` tells what that alone is worth.
-MEDIUM = {"fork", "fork-speed", "tuned-medium"}
+ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
+# Thinking is about two thirds of what a lone agent writes at high effort, and writing most of its time: these arms
+# tell what medium effort alone is worth.
+MEDIUM = {"tuned-medium", "fork-medium"}
 # The arms still in the running: the others lost clearly on every replayed task.
 CANDIDATES = ["fork", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
@@ -377,7 +377,7 @@ def compare(rs, ours, draws=2000):
 def report():
     rs = rows()
     print("all tasks\n" + table(rs))
-    for ours in ("relay", "fork", "fork-speed"):
+    for ours in ("relay", "fork", "fork-medium", "fork-speed"):
         if any(r["arm"] == ours for r in rs):
             print("\n" + compare(rs, ours))
     for name in sorted({r["task"] for r in rs}):
