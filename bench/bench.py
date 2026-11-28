@@ -96,6 +96,8 @@ def setup(t, wt):
     if "prompt" in t:
         # A copy without remotes, so that nothing can be pushed, beside links to the projects it reaches by relative path.
         subprocess.run(["cp", "-a", "--reflink=auto", str(t["repo"]), str(wt)], check=True)
+        git(wt, "reset", "-q", "--hard")  # the owner's uncommitted work stays out; ignored build state stays in
+        git(wt, "clean", "-qfd")
         shutil.rmtree(wt / ".relay", ignore_errors=True)  # the project's own `relay work` ledger and saved sessions
         for r in git(wt, "remote").split():
             git(wt, "remote", "remove", r)
