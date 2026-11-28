@@ -355,11 +355,14 @@ def trial(name):
     fill = {"data": f"{root}-data", "port": 17899}
     env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0", **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
     root.mkdir(exist_ok=True)
+    for s in t.get("siblings", []):  # the folders sit one level deeper than a run's copy, beside their own links
+        (root / s).symlink_to(t["repo"].parent / s)
     try:
         blind(name, "trials", ["delivery", "experience"], ask, ["--disallowedTools", "ScheduleWakeup"], cwd=root, env=env)
     finally:
         for wt in root.iterdir():
-            remove(t, wt)
+            if not wt.is_symlink():
+                remove(t, wt)
         shutil.rmtree(root, ignore_errors=True)
         shutil.rmtree(fill["data"], ignore_errors=True)
 
