@@ -257,7 +257,8 @@ def run_arm(name, arm, rep, resumed=None):
         apply_saved(wt, run_id)
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
     # A run started on a short window is not the arm it claims to be: its agents move work to the second subscription.
-    while int(re.search(r"^claude +5h (\d+)%", sh("relay quota", HERE)[1], re.M)[1]) < 50:
+    # The week keeps a quarter for the owner.
+    while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("relay quota", HERE)[1], re.M)) and (int(q[1]) < 50 or int(q[2]) < 25):
         time.sleep(60)
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
     try:
