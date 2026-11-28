@@ -256,6 +256,9 @@ def run_arm(name, arm, rep, resumed=None):
     if resumed:
         apply_saved(wt, run_id)
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
+    # A run started on a short window is not the arm it claims to be: its agents move work to the second subscription.
+    while int(re.search(r"^claude +5h (\d+)%", sh("relay quota", HERE)[1], re.M)[1]) < 50:
+        time.sleep(60)
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
     try:
         # `env` values may name `{data}`, a throwaway folder beside the copy, and `{port}`, one free per arm, so that a
