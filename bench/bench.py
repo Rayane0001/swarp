@@ -6,6 +6,7 @@
   bench.py resume RUN       continues a run cut short, from its saved diff and conversation
   bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
+  bench.py trial TASK     has an agent that wrote none of them use every run's app of a live TASK blind and score it
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
 Every arm is an Opus coordinator under the owner's own Claude Code settings; only the last line of the brief, access
@@ -293,41 +294,84 @@ def rows():
     return [json.loads(l) for l in RESULTS.read_text().splitlines()] if RESULTS.exists() else []
 
 
-def judge(name):
-    t = task(name)
+def blind(name, key, fields, ask, args=(), **run):
+    """Scores every run of NAME in one session that never learns which arm made which: `ask(runs, labels)` gives its
+    prompt, and each run's score from 1 to 10 on every one of `fields` is added to its row under `key`."""
     runs = [r for r in rows() if r["task"] == name]
     if not runs:
-        sys.exit(f"no runs of {name} to judge")
+        sys.exit(f"no runs of {name} to score")
     random.shuffle(runs)
     labels = {r["id"]: chr(65 + i) for i, r in enumerate(runs)}
-    parts = [
-        f"## Implementation {labels[r['id']]}\nAcceptance tests: {'pass' if r['tests_pass'] else 'fail'}. "
-        f"Clippy warnings: {r['clippy_warnings']}.\n```diff\n{(WORK / (r['id'] + '.patch')).read_text()}\n```"
-        for r in runs
-    ]
-    prompt = (
-        "Independent implementations of the same task follow, each as its diff from the same starting point; the "
-        "acceptance tests, the same for all, are not shown. Score each from 1 to 10 for correctness against the task, "
-        "its constraints and its review focus, and from 1 to 10 for code quality: the fewest lines that stay correct and "
-        "readable for what it delivers, so only lines that serve nothing count against it, cohesive files, any file past 1,000 lines a red flag, no duplicated "
-        "logic, no dead code. Judge each on its own merits.\n\n# Task\n\n"
-        + brief(t) + "\n\n" + "\n\n".join(parts)
-    )
-    score = {"type": "object", "required": ["label", "correctness", "quality", "note"], "properties": {
-        "label": {"type": "string"}, "correctness": {"type": "integer"}, "quality": {"type": "integer"}, "note": {"type": "string"}}}
+    score = {"type": "object", "required": ["label", *fields, "note"], "properties": {
+        "label": {"type": "string"}, "note": {"type": "string"}, **{f: {"type": "integer"} for f in fields}}}
     schema = {"type": "object", "required": ["scores"], "properties": {"scores": {"type": "array", "items": score}}}
-    p = subprocess.run(["claude", "-p", "--model", "opus", "--effort", "high", "--output-format", "json", "--tools", "",
-                        "--json-schema", json.dumps(schema)], input=prompt, capture_output=True, text=True, timeout=TIMEOUT_S)
-    (WORK / f"judge-{name}.json").write_text(p.stdout)
+    p = subprocess.run(["claude", "-p", "--model", "opus", "--effort", "high", "--output-format", "json",
+                        "--json-schema", json.dumps(schema), *args], input=ask(runs, labels), capture_output=True,
+                       text=True, timeout=TIMEOUT_S, **run)
+    (WORK / f"{key}-{name}.json").write_text(p.stdout)
     out = result(p.stdout)
-    # The judge may write "Implementation A" for label A.
+    # The scorer may write "Implementation A" for label A.
     scores = {s["label"].split()[-1]: s for s in out["structured_output"]["scores"]}
-    all_rows = rows()  # re-read: runs that finished while the judge was scoring must not be lost
+    all_rows = rows()  # re-read: runs that finished while it was scoring must not be lost
     for r in all_rows:
         if r["id"] in labels and labels[r["id"]] in scores:
-            r.setdefault("judges", []).append(scores[labels[r["id"]]])
+            r.setdefault(key, []).append(scores[labels[r["id"]]])
     RESULTS.write_text("".join(json.dumps(r) + "\n" for r in all_rows))
-    print(f"judged {len(runs)} runs of {name} for ${out.get('total_cost_usd', 0):.2f}")
+    print(f"{key}: {len(runs)} runs of {name} for ${out.get('total_cost_usd', 0):.2f}", flush=True)
+
+
+def judge(name):
+    def ask(runs, labels):
+        parts = [
+            f"## Implementation {labels[r['id']]}\nAcceptance tests: {'pass' if r['tests_pass'] else 'fail'}. "
+            f"Clippy warnings: {r['clippy_warnings']}.\n```diff\n{(WORK / (r['id'] + '.patch')).read_text()}\n```"
+            for r in runs
+        ]
+        return (
+            "Independent implementations of the same task follow, each as its diff from the same starting point; the "
+            "acceptance tests, the same for all, are not shown. Score each from 1 to 10 for correctness against the task, "
+            "its constraints and its review focus, and from 1 to 10 for code quality: the fewest lines that stay correct and "
+            "readable for what it delivers, so only lines that serve nothing count against it, cohesive files, any file past 1,000 lines a red flag, no duplicated "
+            "logic, no dead code. Judge each on its own merits.\n\n# Task\n\n"
+            + brief(task(name)) + "\n\n" + "\n\n".join(parts)
+        )
+    blind(name, "judges", ["correctness", "quality"], ask, ["--tools", ""])
+
+
+def trial(name):
+    """A live task's apps, used hands-on by an agent that wrote none of them, each rebuilt into a folder named by its label."""
+    t, root = task(name), WORK / f"trial-{name}"
+    def ask(runs, labels):
+        for r in runs:
+            rebuild(r["id"], root / labels[r["id"]])
+        return (
+            f"Folders {', '.join(sorted(labels.values()))} each hold the same app, changed by a different developer for "
+            "its owner's request below. Use each app the way its owner would, on the device it is made for, through "
+            "everything the request touches; build and run each one with its own tools, change none of its sources and "
+            "nothing outside these folders. Score each from 1 to 10 for how fully the app delivers the request and from "
+            "1 to 10 for the experience of using it, and note what you saw. Judge each on its own merits.\n\n"
+            f"# Request\n\n{t['prompt']}"
+        )
+    fill = {"data": f"{root}-data", "port": 17899}
+    env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0", **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
+    root.mkdir(exist_ok=True)
+    try:
+        blind(name, "trials", ["delivery", "experience"], ask, ["--disallowedTools", "ScheduleWakeup"], cwd=root, env=env)
+    finally:
+        for wt in root.iterdir():
+            remove(t, wt)
+        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(fill["data"], ignore_errors=True)
+
+
+def rebuild(run_id, wt):
+    """A finished run's tree, made again from a fresh copy and the saved diffs it stands on."""
+    r = next(r for r in rows() if r["id"] == run_id)
+    t = task(r["task"])
+    setup(t, wt)
+    for saved in [*t.get("start", []), *filter(None, [t.get("continue", {}).get(r["arm"])]), run_id]:
+        apply_saved(wt, saved)
+    return wt
 
 
 def table(rs):
@@ -414,6 +458,8 @@ if __name__ == "__main__":
             (WORK / f"{run_id}.inbox" / f"{time.time_ns()}.txt").write_text(" ".join(words))
         case ["judge", name]:
             judge(name)
+        case ["trial", name]:
+            trial(name)
         case ["report"]:
             report()
         case _:
