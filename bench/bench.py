@@ -41,6 +41,9 @@ ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
 # Thinking is about two thirds of what a lone agent writes at high effort, and writing most of its time: these arms
 # tell what medium effort alone is worth.
 MEDIUM = {"tuned-medium", "fork-medium"}
+# Fast mode writes about 2.5 times faster, billed to usage credits: these arms tell whether it beats any number of forks.
+ARMS["tuned-fast"], ARMS["fork-speed-fast"] = ARMS["tuned"], ARMS["fork-speed"]
+FAST = {"tuned-fast", "fork-speed-fast"}
 # The arms still in the running: the others lost clearly on every replayed task.
 CANDIDATES = ["fork", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
@@ -234,7 +237,8 @@ def run_arm(name, arm, rep, resumed=None):
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
     cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
-           "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
+           "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup",
+           *(["--settings", '{"fastMode": true}'] if arm in FAST else [])]
     # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
     # and the prior run's are the starting point, so they belong to the base, not to this run's diff.
     for earlier in [*t.get("start", []), *([prior["id"]] if prior else [])]:
