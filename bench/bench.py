@@ -52,8 +52,8 @@ DISPOSABLE = "This directory is a disposable copy made to compare ways of workin
 
 
 def sh(cmd, cwd, timeout=None):
-    p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout + p.stderr
+    p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    return p.returncode, p.stdout  # interleaved, so a failure's tail is its last lines and not stderr's
 
 
 def git(cwd, *args):
