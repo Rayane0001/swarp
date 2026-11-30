@@ -9,8 +9,8 @@
   bench.py trial TASK     has an agent that wrote none of them use every run's app of a live TASK blind and score it
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
-Every arm is an Opus coordinator under the owner's own Claude Code settings; only the last line of the brief, access
-to the Agent tool and the effort differ.
+Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
+line of the brief, access to the Agent tool and the effort differ. Fable never runs a helper: the skill starts them on Opus.
 """
 import json, os, random, re, shutil, statistics, subprocess, sys, time, tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +22,7 @@ WORK = Path.home() / ".cache/relay-bench"
 # shortcut: two runs at once fit this machine's memory with their cargo builds; raise on a larger machine.
 JOBS = 2
 TIMEOUT_S = 3600
+MODEL = "fable"  # the coder of every arm; the judge and the reviewers stay on Opus
 ARMS = {
     "solo": ("Do all the work yourself.", True),
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
@@ -240,7 +241,7 @@ def run_arm(name, arm, rep, resumed=None):
     instruction, no_agent_tool = ARMS[arm]
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
-    cmd = ["claude", "-p", prompt, "--model", "opus", "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
+    cmd = ["claude", "-p", prompt, "--model", MODEL, "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup",
            *(["--settings", '{"fastMode": true}'] if arm in FAST else [])]
     # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
