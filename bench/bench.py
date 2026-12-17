@@ -31,7 +31,7 @@ ARMS = {
     # `relay` rows ran the skill of commit 3e84532, whose workers started without the coordinator's context; `fork` and
     # `fork-speed` run the skill as it is now.
     "fork": ("Use relay.", False),
-    "fork-speed": ("Use relay in speed mode.", False),
+    "fork-speed": ("Use relay in fast mode.", False),
     # One agent alone with the goals and working rules relay gives its coordinator and workers, so that relay's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
