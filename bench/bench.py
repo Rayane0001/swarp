@@ -6,7 +6,6 @@
   bench.py resume RUN       continues a run cut short, from its saved diff and conversation
   bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
-  bench.py trial TASK     has an agent that wrote none of them use every run's app of a live TASK blind and score it
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
 Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
@@ -43,9 +42,6 @@ ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
 # Thinking is about two thirds of what a lone agent writes at high effort, and writing most of its time: these arms
 # tell what medium effort alone is worth.
 MEDIUM = {"tuned-medium", "fork-medium"}
-# Fast mode writes about 2.5 times faster, billed to usage credits: these arms tell whether it beats any number of forks.
-ARMS["tuned-fast"], ARMS["fork-speed-fast"] = ARMS["tuned"], ARMS["fork-speed"]
-FAST = {"tuned-fast", "fork-speed-fast"}
 # The arms still in the running: the others lost clearly on every replayed task.
 CANDIDATES = ["fork", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
@@ -179,6 +175,14 @@ def result(stdout):
     return next((e for e in reversed(val) if e.get("type") == "result"), {}) if isinstance(val, list) else val
 
 
+def record_quota(log):
+    """Hands a run's latest Claude window readings to relay's quota record, which only an interactive statusline feeds
+    otherwise: without it `relay quota`, the wait before each run and the usage guard see nothing."""
+    w = json.loads(next(l for l in reversed(log.splitlines()) if '"rate_limit_event"' in l))["rate_limit_info"]["unifiedWindows"]
+    limits = {k: {"used_percentage": round(w[k]["utilization"] * 100), "resets_at": w[k]["resetsAt"]} for k in ("five_hour", "seven_day") if k in w}
+    subprocess.run(["relay", "statusline"], input=json.dumps({"rate_limits": limits}), capture_output=True, text=True, check=True)
+
+
 def converse(cmd, wt, env, t, run_id, fill):
     """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
     mid-task, as in real use: `bench.py say RUN TEXT` any time, or the task's `inject` prompt `inject.after` seconds in.
@@ -189,7 +193,7 @@ def converse(cmd, wt, env, t, run_id, fill):
     events, inbox = WORK / f"{run_id}.events.jsonl", WORK / f"{run_id}.inbox"
     inbox.mkdir(exist_ok=True)
     pending = [(t["inject"]["after"], t["inject"]["prompt"].format(**fill))] if "inject" in t else []
-    t0, turns_at_send = time.monotonic(), 0
+    t0, turns_at_send, quota_seen = time.monotonic(), 0, 0
     with events.open("w") as out:  # a file, not a pipe: the run must never block on unread output
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE, stdout=out, text=True)
         p.stdin.write(msg(prompt)); p.stdin.flush()
@@ -201,6 +205,8 @@ def converse(cmd, wt, env, t, run_id, fill):
             for f in sorted(inbox.glob("*.txt")):
                 pending.append((0, f.read_text())); f.unlink()
             log = events.read_text()
+            if (n := log.count('"rate_limit_event"')) > quota_seen:
+                quota_seen = n; record_quota(log)
             turns = log.count('"type":"result"')
             busy = re.findall(r'"background_tasks_changed","tasks":\[(.)', log)[-1:] not in ([], ["]"])
             for item in [x for x in pending if time.monotonic() - t0 >= x[0]]:
@@ -242,8 +248,7 @@ def run_arm(name, arm, rep, resumed=None):
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
     cmd = ["claude", "-p", prompt, "--model", MODEL, "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
-           "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup",
-           *(["--settings", '{"fastMode": true}'] if arm in FAST else [])]
+           "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
     # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
     # and the prior run's are the starting point, so they belong to the base, not to this run's diff.
     for earlier in [*t.get("start", []), *([prior["id"]] if prior else [])]:
@@ -343,44 +348,6 @@ def judge(name):
     blind(name, "judges", ["correctness", "quality"], ask, ["--tools", ""])
 
 
-def trial(name):
-    """A live task's apps, used hands-on by an agent that wrote none of them, each rebuilt into a folder named by its label."""
-    t, root = task(name), WORK / f"trial-{name}"
-    def ask(runs, labels):
-        for r in runs:
-            rebuild(r["id"], root / labels[r["id"]])
-        return (
-            f"Folders {', '.join(sorted(labels.values()))} each hold the same app, changed by a different developer for "
-            "its owner's request below. Use each app the way its owner would, on the device it is made for, through "
-            "everything the request touches; build and run each one with its own tools, change none of its sources and "
-            "nothing outside these folders. Score each from 1 to 10 for how fully the app delivers the request and from "
-            "1 to 10 for the experience of using it, and note what you saw. Judge each on its own merits.\n\n"
-            f"# Request\n\n{t['prompt']}"
-        )
-    fill = {"data": f"{root}-data", "port": 17899}
-    env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0", **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
-    root.mkdir(exist_ok=True)
-    for s in t.get("siblings", []):  # the folders sit one level deeper than a run's copy, beside their own links
-        (root / s).symlink_to(t["repo"].parent / s)
-    try:
-        blind(name, "trials", ["delivery", "experience"], ask, ["--disallowedTools", "ScheduleWakeup"], cwd=root, env=env)
-    finally:
-        for wt in root.iterdir():
-            if not wt.is_symlink():
-                remove(t, wt)
-        shutil.rmtree(root, ignore_errors=True)
-        shutil.rmtree(fill["data"], ignore_errors=True)
-
-
-def rebuild(run_id, wt):
-    """A finished run's tree, made again from a fresh copy and the saved diffs it stands on."""
-    r = next(r for r in rows() if r["id"] == run_id)
-    t = task(r["task"])
-    setup(t, wt)
-    for saved in [*t.get("start", []), *filter(None, [t.get("continue", {}).get(r["arm"])]), run_id]:
-        apply_saved(wt, saved)
-    return wt
-
 
 def table(rs):
     """One line per arm: runs, passes, mean cost, mean minutes, mean judge scores, mean lines added."""
@@ -466,8 +433,6 @@ if __name__ == "__main__":
             (WORK / f"{run_id}.inbox" / f"{time.time_ns()}.txt").write_text(" ".join(words))
         case ["judge", name]:
             judge(name)
-        case ["trial", name]:
-            trial(name)
         case ["report"]:
             report()
         case _:
