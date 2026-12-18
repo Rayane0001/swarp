@@ -6,6 +6,7 @@
   bench.py resume RUN       continues a run cut short, from its saved diff and conversation
   bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
+  bench.py chain TASK     starts every arm of TASK from the winner of the task it runs `after`
   bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
 
 Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
@@ -284,6 +285,8 @@ def run_arm(name, arm, rep, resumed=None):
     seconds = time.monotonic() - t0
     patch, m = measure(t, wt, base)
     (WORK / f"{run_id}.patch").write_text(patch)
+    # Its commits too, so that a winner joins the project one commit per step, as the run made them.
+    (WORK / f"{run_id}.mbox").write_text(git(wt, "format-patch", "--stdout", "--binary", f"{base}..HEAD", "--", ".", ":(exclude)relay.toml"))
     sid = res.get("session_id")
     usage = sh(["relay", "usage", sid], wt)[1].strip().splitlines() if sid else []
     # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after its prior.
@@ -348,6 +351,31 @@ def judge(name):
         )
     blind(name, "judges", ["correctness", "quality"], ask, ["--tools", ""])
 
+
+
+def winner(name):
+    """The racing rules: checks passed, then the judge's scores, then time, then cost."""
+    def rank(r):
+        j = r.get("judges") or [{"correctness": 0, "quality": 0}]
+        return r["tests_pass"], statistics.mean(s["correctness"] + s["quality"] for s in j), -r["seconds"], -r["cost_usd"]
+    return max((r for r in rows() if r["task"] == name and not r["error"]), key=rank)["id"]
+
+
+def chain(name):
+    """Writes the `start` of a task that runs `after` another into tasks.toml: that task's own start, then its winner."""
+    if not (prev := task(name).get("after")):
+        return
+    start = [*task(prev).get("start", []), winner(prev)]
+    p = HERE / "tasks.toml"
+    lines = p.read_text().split("\n")
+    i = lines.index(f"[{name}]") + 1
+    while lines[i].startswith("#"):
+        i += 1
+    if lines[i].startswith("start ="):
+        del lines[i]
+    lines.insert(i, "start = " + json.dumps(start))
+    p.write_text("\n".join(lines))
+    print(name, "starts from", start)
 
 
 def table(rs):
@@ -434,6 +462,8 @@ if __name__ == "__main__":
             (WORK / f"{run_id}.inbox" / f"{time.time_ns()}.txt").write_text(" ".join(words))
         case ["judge", name]:
             judge(name)
+        case ["chain", name]:
+            chain(name)
         case ["report"]:
             report()
         case _:
