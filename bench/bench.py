@@ -178,7 +178,8 @@ def result(stdout):
 def record_quota(log):
     """Hands a run's latest Claude window readings to relay's quota record, which only an interactive statusline feeds
     otherwise: without it `relay quota`, the wait before each run and the usage guard see nothing."""
-    w = json.loads(next(l for l in reversed(log.splitlines()) if '"rate_limit_event"' in l))["rate_limit_info"]["unifiedWindows"]
+    # Some readings carry only a status, no windows: the latest one that has them counts.
+    w = json.loads(next(l for l in reversed(log.splitlines()) if '"unifiedWindows"' in l))["rate_limit_info"]["unifiedWindows"]
     limits = {k: {"used_percentage": round(w[k]["utilization"] * 100), "resets_at": w[k]["resetsAt"]} for k in ("five_hour", "seven_day") if k in w}
     subprocess.run(["relay", "statusline"], input=json.dumps({"rate_limits": limits}), capture_output=True, text=True, check=True)
 
@@ -205,7 +206,7 @@ def converse(cmd, wt, env, t, run_id, fill):
             for f in sorted(inbox.glob("*.txt")):
                 pending.append((0, f.read_text())); f.unlink()
             log = events.read_text()
-            if (n := log.count('"rate_limit_event"')) > quota_seen:
+            if (n := log.count('"unifiedWindows"')) > quota_seen:
                 quota_seen = n; record_quota(log)
             turns = log.count('"type":"result"')
             busy = re.findall(r'"background_tasks_changed","tasks":\[(.)', log)[-1:] not in ([], ["]"])
