@@ -275,9 +275,9 @@ def run_arm(name, arm, rep, resumed=None):
     if resumed:
         apply_saved(wt, run_id)
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
-    # A run starts only on half a 5-hour window and a quarter of the week, and the usage guard stops every bench unit
-    # at 30% of the window left: the owner's own sessions keep the rest (owner, 2026-12-19).
-    while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("relay quota", HERE)[1], re.M)) and (int(q[1]) < 50 or int(q[2]) < 25):
+    # A run starts only on 40% of the 5-hour window and a quarter of the week, and the usage guard stops every bench unit
+    # at 25% of the window left: the owner's own sessions keep the rest (owner, 2026-12-19).
+    while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("relay quota", HERE)[1], re.M)) and (int(q[1]) < 40 or int(q[2]) < 25):
         time.sleep(60)
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
     try:
