@@ -144,7 +144,12 @@ pub fn read_claude(dir: &Path, now: i64) -> Vec<Window> {
     if now.saturating_sub(at) > CLAUDE_TTL_S {
         return Vec::new();
     }
+    // A window whose reset has passed starts again empty: its old reading would block every wait on quota until a
+    // statusline or a bench run reads it anew.
     parse_claude_cache(&raw)
+        .into_iter()
+        .map(|w| if w.resets_at.is_some_and(|r| r <= now) { Window { left: Some(1.0), resets_at: None, ..w } } else { w })
+        .collect()
 }
 
 fn system_time_to_unix(t: SystemTime) -> i64 {

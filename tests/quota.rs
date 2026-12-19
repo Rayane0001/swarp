@@ -96,6 +96,18 @@ fn stale_cache_unknown() {
 }
 
 #[test]
+fn a_window_past_its_reset_reads_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = relay::state::now();
+    let v = serde_json::json!({"at": now - 60, "rate_limits": {"five_hour": {"used_percentage": 100, "resets_at": now - 10},
+                                                           "seven_day": {"used_percentage": 40, "resets_at": now + 100}}});
+    std::fs::write(dir.path().join("claude-usage.json"), v.to_string()).unwrap();
+    let w = quota::read_claude(dir.path(), now);
+    assert_eq!((w[0].left, w[0].resets_at), (Some(1.0), None));
+    assert_eq!(w[1].left, Some(0.6));
+}
+
+#[test]
 fn read_all_from_caches() {
     let _g = ENV.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -104,7 +116,8 @@ fn read_all_from_caches() {
     // Resets in the future, so the cache stays valid and the real agy is never called.
     std::fs::write(cache.join("relay/agy-usage.json"), AGY.replace("2026-11-", "2099-11-")).unwrap();
     let now = relay::state::now();
-    let c = serde_json::json!({"at": now, "rate_limits": serde_json::from_str::<serde_json::Value>(CLAUDE).unwrap()["rate_limits"]});
+    // Resets in the future too: a window past its reset reads as empty.
+    let c = serde_json::json!({"at": now, "rate_limits": serde_json::from_str::<serde_json::Value>(&CLAUDE.replace(":179", ":409")).unwrap()["rate_limits"]});
     std::fs::write(cache.join("relay/claude-usage.json"), c.to_string()).unwrap();
     unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
     std::fs::write(cache.join("relay/agy-models.txt"), include_str!("fixtures/agy_models.txt")).unwrap();
