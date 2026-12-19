@@ -187,14 +187,15 @@ def record_quota(log):
 
 def converse(cmd, wt, env, t, run_id, fill):
     """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
-    mid-task, as in real use: `bench.py say RUN TEXT` any time, or the task's `inject` prompt `inject.after` seconds in.
+    mid-task, as in real use: `bench.py say RUN TEXT` any time, or each of the task's `inject` prompts `after` seconds in.
     Input closes once a turn ends with nothing left to send and no background task running. Returns the run's events as one JSON list."""
     prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
     cmd[cmd.index("json")] = "stream-json"
     msg = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
     events, inbox = WORK / f"{run_id}.events.jsonl", WORK / f"{run_id}.inbox"
     inbox.mkdir(exist_ok=True)
-    pending = [(t["inject"]["after"], t["inject"]["prompt"].format(**fill))] if "inject" in t else []
+    injects = t.get("inject", [])  # one message or a list of them
+    pending = [(i["after"], i["prompt"].format(**fill)) for i in ([injects] if isinstance(injects, dict) else injects)]
     t0, turns_at_send, quota_seen = time.monotonic(), 0, 0
     with events.open("w") as out:  # a file, not a pipe: the run must never block on unread output
         p = subprocess.Popen(cmd, cwd=wt, env=env, stdin=subprocess.PIPE, stdout=out, text=True)
