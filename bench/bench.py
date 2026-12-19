@@ -287,6 +287,7 @@ def run_arm(name, arm, rep, resumed=None):
     (WORK / f"{run_id}.patch").write_text(patch)
     # Its commits too, so that a winner joins the project one commit per step, as the run made them.
     (WORK / f"{run_id}.mbox").write_text(git(wt, "format-patch", "--stdout", "--binary", f"{base}..HEAD", "--", ".", ":(exclude)relay.toml"))
+    (WORK / f"{run_id}.rest.patch").write_text(git(wt, "diff", "--cached", "--binary", "HEAD", "--", ".", ":(exclude)relay.toml"))  # left uncommitted
     sid = res.get("session_id")
     usage = sh(["relay", "usage", sid], wt)[1].strip().splitlines() if sid else []
     # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after its prior.
