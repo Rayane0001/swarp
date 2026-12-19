@@ -237,14 +237,24 @@ def apply_saved(wt, run_id):
     git(wt, "add", "-A")
 
 
+def history(name, arm):
+    """The runs whose conversation a run of `name` by `arm` goes on with, oldest first: `continue` names, per arm, the
+    run it continues, and that run may continue another."""
+    out, cur = [], task(name).get("continue", {}).get(arm)
+    while cur:
+        out.insert(0, r := next(r for r in rows() if r["id"] == cur))
+        cur = task(r["task"]).get("continue", {}).get(arm)
+    return out
+
+
 def run_arm(name, arm, rep, resumed=None):
     """Runs one arm on a fresh copy; with `resumed`, an earlier row of it cut short, its copy is rebuilt from the saved
     diff and its conversation continued, and the row is replaced with both parts added together."""
     t, run_id = task(name), f"{name}-{arm}-{rep}"
-    # `continue` names, per arm, an earlier run whose conversation this one goes on with: a conversation is found by
-    # the folder it ran in, so the fresh copy takes that run's folder.
-    prior = next((r for r in rows() if r["id"] == t.get("continue", {}).get(arm)), None)
-    wt = WORK / (prior["id"] if prior else run_id)
+    # A conversation is found by the folder it began in, so the fresh copy takes the folder of its first run.
+    past = history(name, arm)
+    prior = past[-1] if past else None
+    wt = WORK / (past[0]["id"] if past else run_id)
     base = setup(t, wt)
     instruction, no_agent_tool = ARMS[arm]
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
@@ -253,7 +263,7 @@ def run_arm(name, arm, rep, resumed=None):
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
     # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
     # and the prior run's are the starting point, so they belong to the base, not to this run's diff.
-    for earlier in [*t.get("start", []), *([prior["id"]] if prior else [])]:
+    for earlier in [*t.get("start", []), *(r["id"] for r in past)]:
         apply_saved(wt, earlier)
         commit(wt, f"{earlier} as left")
         base = git(wt, "rev-parse", "HEAD").strip()
@@ -290,11 +300,11 @@ def run_arm(name, arm, rep, resumed=None):
     (WORK / f"{run_id}.rest.patch").write_text(git(wt, "diff", "--cached", "--binary", "HEAD", "--", ".", ":(exclude)relay.toml"))  # left uncommitted
     sid = res.get("session_id")
     usage = sh(["relay", "usage", sid], wt)[1].strip().splitlines() if sid else []
-    # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after its prior.
+    # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after them.
     spent = sum(float(c) for u in usage for c in re.findall(r"\$(\d+\.\d+)", u)[:1]) or res.get("total_cost_usd") or 0
     row = {
         "id": run_id, "task": name, "arm": arm, "rep": rep, "session": sid, "seconds": round(seconds) + (resumed["seconds"] if resumed else 0),
-        "cost_usd": round(spent + m["relay_work_cost_usd"] - (prior["cost_usd"] if prior else 0), 3), "turns": res.get("num_turns"),
+        "cost_usd": round(spent + m["relay_work_cost_usd"] - sum(r["cost_usd"] for r in past), 3), "turns": res.get("num_turns"),
         "error": error or (res.get("result", "")[:300] if res.get("is_error") else None),
         "agents": usage, **m,
         # Runs overlap, so a change seen here may come from any run that was going at the time.
