@@ -17,6 +17,7 @@ dependencies = [
  "dirs",
  "http-body-util",
  "hudsucker",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

@@ -332,9 +332,15 @@ pub fn read_all(cfg: &Config) -> QuotaView {
         .collect()
 }
 
-fn utc_hhmm(ts: i64) -> String {
-    let secs = ts.rem_euclid(86_400);
-    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+/// `ts` as `HH:MM` on this machine's clock.
+fn local_hhmm(ts: i64) -> String {
+    // SAFETY: `tm` is integers and a pointer that libc fills, and both references outlive the call.
+    let tm = unsafe {
+        let mut tm = std::mem::zeroed::<libc::tm>();
+        assert!(!libc::localtime_r(&(ts as libc::time_t), &mut tm).is_null(), "no local time for {ts}");
+        tm
+    };
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
 fn format_window(w: &Window) -> String {
@@ -343,12 +349,12 @@ fn format_window(w: &Window) -> String {
         None => "? left".to_string(),
     };
     match w.resets_at {
-        Some(ts) => format!("{} {pct} (resets {})", w.name, utc_hhmm(ts)),
+        Some(ts) => format!("{} {pct} (resets {})", w.name, local_hhmm(ts)),
         None => format!("{} {pct}", w.name),
     }
 }
 
-/// Formats `q` as one line per pool sorted by pool name, with UTC `HH:MM` times and source tag last.
+/// Formats `q` as one line per pool sorted by pool name, with local `HH:MM` times and source tag last.
 pub fn format_view(q: &QuotaView) -> String {
     let mut pools: Vec<_> = q.iter().collect();
     pools.sort_by_key(|(pool, _)| *pool);
@@ -367,19 +373,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn utc_hhmm_formats_and_wraps() {
-        assert_eq!(utc_hhmm(0), "00:00");
-        assert_eq!(utc_hhmm(13 * 3600 + 5 * 60 + 42), "13:05");
-        assert_eq!(utc_hhmm(-3600), "23:00");
-    }
-
-    #[test]
     fn format_view_sorts_pools() {
         let mut q = QuotaView::new();
-        let w = Window { name: "5h".into(), left: Some(0.5), resets_at: Some(3600) };
+        let w = Window { name: "5h".into(), left: Some(0.5), resets_at: None };
         q.insert("z-pool".into(), vec![w]);
         q.insert("a-pool".into(), vec![]);
-        assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left (resets 01:00)  [vendor]\n");
+        assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left  [vendor]\n");
     }
 
     #[test]

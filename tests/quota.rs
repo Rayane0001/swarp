@@ -139,3 +139,21 @@ fn unknown_pool_formats() {
     q.insert("x".into(), vec![]);
     assert_eq!(quota::format_view(&q).trim(), "x  [unknown]");
 }
+
+#[test]
+fn quota_prints_reset_times_on_the_local_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = common::repo(tmp.path());
+    let xdg = tmp.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("relay")).unwrap();
+    std::fs::write(xdg.join("relay/config.toml"), "agy_discover = false\n").unwrap();
+    let reset = relay::state::now() + 3600;
+    let seen = serde_json::json!({"at": reset - 3600, "rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": reset}}});
+    std::fs::write(xdg.join("relay/claude-usage.json"), seen.to_string()).unwrap();
+    // A zone given by its offset, five and a half hours ahead of UTC, needs no zone database.
+    let envs = [("XDG_CONFIG_HOME", xdg.as_os_str()), ("XDG_CACHE_HOME", xdg.as_os_str()), ("TZ", "XXX-5:30".as_ref())];
+    let o = Command::new(common::bin()).arg("quota").current_dir(&repo).envs(envs).output().unwrap();
+    let local = (reset + 19_800).rem_euclid(86_400);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains(&format!("5h 90% left (resets {:02}:{:02})", local / 3600, local % 3600 / 60)), "{out}");
+}
