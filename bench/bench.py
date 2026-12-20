@@ -7,7 +7,8 @@
   bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
   bench.py chain TASK     starts every arm of TASK from the winner of the task it runs `after`
-  bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges
+  bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges,
+                          ending with relay's modes against solo, which it writes into README.md (report.py)
 
 Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
 line of the brief, access to the Agent tool and the effort differ. Fable never runs a helper: the skill starts them on Opus.
@@ -390,70 +391,6 @@ def chain(name):
     print(name, "starts from", start)
 
 
-def table(rs):
-    """One line per arm: runs, passes, mean cost, mean minutes, mean judge scores, mean lines added."""
-    mean = lambda xs: statistics.mean(xs) if xs else float("nan")
-    lines = ["arm         runs  pass  $ mean  min mean  correct  quality  +lines"]
-    for arm in ARMS:
-        a = [r for r in rs if r["arm"] == arm]
-        if not a:
-            continue
-        j = [s for r in a for s in r.get("judges", [])]
-        lines.append(
-            f"{arm:<10}  {len(a):>4}  {sum(r['tests_pass'] for r in a):>4}  {mean([r['cost_usd'] for r in a]):>6.2f}  "
-            f"{mean([r['seconds'] / 60 for r in a]):>8.1f}  {mean([s['correctness'] for s in j]):>7.1f}  "
-            f"{mean([s['quality'] for s in j]):>7.1f}  {mean([r['added'] for r in a]):>6.0f}"
-        )
-    return "\n".join(lines)
-
-
-def compare(rs, ours, draws=2000):
-    """The arm `ours` against each other arm on the tasks both ran, with 95% ranges from resampling each arm's runs per task.
-
-    Cost and time are its mean over the other arm's, pooled across tasks as a geometric mean; quality is its mean
-    judged score minus the other's, averaged across tasks. It wins, as fixed before the full run, when it
-    passes at least as often, scores at most 1 point lower, and the range of its cost or time ratio lies below 1.
-    """
-    cells = {}
-    for r in rs:
-        cells.setdefault((r["task"], r["arm"]), []).append(r)
-    mean, rng = statistics.mean, random.Random(0)
-    quality = lambda runs: mean(s["quality"] for r in runs for s in r.get("judges", []))
-
-    def point(cell, tasks, arm):
-        ratio = lambda key: statistics.geometric_mean(
-            [mean(r[key] for r in cell[t, ours]) / mean(r[key] for r in cell[t, arm]) for t in tasks])
-        judged = [t for t in tasks if all(r.get("judges") for r in cell[t, ours] + cell[t, arm])]
-        return ratio("cost_usd"), ratio("seconds"), mean(quality(cell[t, ours]) - quality(cell[t, arm]) for t in judged) if judged else float("nan")
-
-    lines = [f"{ours:<10}  tasks  pass ours/other   $ ratio [95%]       time ratio [95%]    quality diff [95%]   win"]
-    for arm in ARMS:
-        tasks = sorted(t for t, a in cells if a == arm and (t, ours) in cells)
-        if arm == ours or not tasks:
-            continue
-        est = point(cells, tasks, arm)
-        boot = [point({k: rng.choices(v, k=len(v)) for k, v in cells.items()}, tasks, arm) for _ in range(draws)]
-        ranges = [(q[0], q[-1]) for q in (statistics.quantiles(xs, n=40) for xs in zip(*boot))]
-        passes = [mean(r["tests_pass"] for t in tasks for r in cells[t, a]) for a in (ours, arm)]
-        win = passes[0] >= passes[1] and not est[2] < -1 and (ranges[0][1] < 1 or ranges[1][1] < 1)
-        # A single run gives no spread to resample, so its range says nothing.
-        enough = all(len(cells[t, a]) > 1 for t in tasks for a in (ours, arm))
-        verdict = ("yes" if win else "no") if enough else "too few runs"
-        lines.append(f"{arm:<10}  {len(tasks):>5}  {passes[0]:>5.0%}/{passes[1]:<5.0%}  " + "  ".join(
-            f"{e:>5.2f} [{lo:.2f}, {hi:.2f}]" for e, (lo, hi) in zip(est, ranges)) + f"  {verdict}")
-    return "\n".join(lines)
-
-
-def report():
-    rs = rows()
-    print("all tasks\n" + table(rs))
-    for ours in ("relay", "fork", "fork-medium", "fork-speed"):
-        if any(r["arm"] == ours for r in rs):
-            print("\n" + compare(rs, ours))
-    for name in sorted({r["task"] for r in rs}):
-        print(f"\n{name}\n" + table([r for r in rs if r["task"] == name]))
-
-
 if __name__ == "__main__":
     # Everything a run starts, its builds and checks included, stays inside the memory-capped slice of the owner's
     # machine, so that parallel runs can never take the memory the desktop needs.
@@ -477,6 +414,8 @@ if __name__ == "__main__":
         case ["chain", name]:
             chain(name)
         case ["report"]:
-            report()
+            sys.path.insert(0, str(HERE))  # -I leaves the script's own directory off the path
+            import report
+            report.report(rows(), HERE.parent / "README.md")
         case _:
             sys.exit(__doc__)
