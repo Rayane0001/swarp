@@ -36,6 +36,8 @@ enum Cmd {
         #[arg(long)]
         chain: Option<String>,
     },
+    /// PostToolUse hook for Claude Code: tells an agent the lines the other agents of its session changed.
+    Memory,
     /// Coordinator setup.
     Host {
         #[command(subcommand)]
@@ -45,7 +47,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
-    /// Install the skill and the statusline tap for Claude Code.
+    /// Install the skill, the statusline tap and the shared memory of writes for Claude Code.
     Install,
 }
 
@@ -107,6 +109,7 @@ fn main() -> ExitCode {
             statusline(chain.as_deref());
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Memory => memory(),
         Cmd::Host { cmd: HostCmd::Install } => host_install(),
     };
     res.unwrap_or_else(|e| {
@@ -209,6 +212,14 @@ fn statusline(chain: Option<&str>) {
     if let Some(advice) = relay::quota::clear_advice(&input) {
         println!("{advice}");
     }
+}
+
+fn memory() -> anyhow::Result<ExitCode> {
+    let dir = relay::quota::cache_dir().ok_or_else(|| anyhow::anyhow!("cannot determine the cache directory"))?;
+    if let Some(told) = relay::memory::hook(&dir.join("memory"), &std::io::read_to_string(std::io::stdin())?)? {
+        println!("{told}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn host_install() -> anyhow::Result<ExitCode> {

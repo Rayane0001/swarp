@@ -13,6 +13,7 @@ fn install_claude_chains_statusline() {
     assert_eq!(s["statusLine"]["command"], "relay statusline --chain 'foo '\\''bar'\\'''");
     assert_eq!(s["statusLine"]["type"], "command");
     assert_eq!(s["other"], 1);
+    assert_eq!(s["hooks"]["PostToolUse"], serde_json::json!([{"matcher": "*", "hooks": [{"type": "command", "command": "relay memory"}]}]));
     assert_eq!(std::fs::read_to_string(h.join(".claude/settings.json.bak")).unwrap(), original);
     std::fs::create_dir_all(h.join(".claude/skills/relay-run")).unwrap();
     std::fs::create_dir_all(h.join(".claude/agents")).unwrap();
@@ -35,6 +36,21 @@ fn install_claude_without_statusline() {
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap()).unwrap();
     assert_eq!(s["statusLine"]["command"], "relay statusline");
+}
+
+#[test]
+fn install_adds_the_memory_hook_beside_existing_hooks_and_an_installed_statusline() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".claude/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let before = r#"{"statusLine":{"type":"command","command":"relay statusline"},"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#;
+    std::fs::write(&settings, before).unwrap();
+    host::install(home.path()).unwrap();
+    let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let commands: Vec<_> = s["hooks"]["PostToolUse"].as_array().unwrap().iter().map(|h| h["hooks"][0]["command"].as_str().unwrap()).collect();
+    assert_eq!(commands, ["mine", "relay memory"]);
+    assert_eq!(s["statusLine"]["command"], "relay statusline");
+    assert!(!settings.with_extension("json.bak").exists(), "settings relay already tapped are not the backup");
 }
 
 #[test]

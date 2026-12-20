@@ -1,6 +1,7 @@
 pub mod config;
 pub mod guard;
 pub mod host;
+pub mod memory;
 pub mod process;
 pub mod provider;
 pub mod proxy;
