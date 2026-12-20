@@ -143,6 +143,25 @@ fn work_prints_the_answer_and_falls_back_when_a_quota_runs_out() {
     assert_eq!(relay(tmp.path(), &cfg, &["work", "--model", "nope", "x"], &[]).status.code(), Some(2));
 }
 
+#[test]
+fn work_refuses_to_resume_a_conversation_past_the_reread_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = format!("fake_command = \"sh '{SCRIPT}'\"\n{}", fake_model("one"));
+    let dir = tmp.path().join("a & b/repo/.relay");
+    repo(tmp.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let row = |n: u64| format!("{{\"session\":\"s\",\"model_id\":\"one\",\"cache_read_tokens\":{n}}}\n");
+    std::fs::write(dir.join("ledger.jsonl"), row(3_000_000)).unwrap();
+    assert!(relay(tmp.path(), &cfg, &["work", "--resume", "s", "more"], &[]).status.success());
+    let lower = format!("resume_max_reread = 3_000_000\n{cfg}");
+    assert_eq!(relay(tmp.path(), &lower, &["work", "--resume", "s", "more"], &[]).status.code(), Some(2), "the configuration sets the limit");
+    std::fs::write(dir.join("ledger.jsonl"), row(3_000_000) + &row(1_000_000)).unwrap();
+    let o = relay(tmp.path(), &cfg, &["work", "--resume", "s", "more"], &[]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(text(&o).contains("re-read 4000000 tokens, past the limit of 4000000 (resume_max_reread)"), "{}", text(&o));
+    assert_eq!(std::fs::read_to_string(dir.join("ledger.jsonl")).unwrap().lines().count(), 2, "no worker started");
+}
+
 fn session_files(sd: &Path, id: &str) -> [PathBuf; 3] {
     [sd.join("brain").join(id), sd.join("conversations").join(format!("{id}.db")), sd.join("presence").join(format!("{id}.lock"))]
 }

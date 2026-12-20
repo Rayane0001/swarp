@@ -131,12 +131,19 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
         None => std::io::read_to_string(std::io::stdin())?,
     };
     anyhow::ensure!(!prompt.trim().is_empty(), "empty prompt");
+    let past: Vec<_> = match a.resume.as_deref() {
+        Some(sid) => relay::worker::ledger_rows(p).into_iter().filter(|r| r["session"] == sid).collect(),
+        None => Vec::new(),
+    };
+    // Each turn re-reads the whole conversation: past this, a fresh worker with a full prompt costs less.
+    let reread: u64 = past.iter().filter_map(|r| r["cache_read_tokens"].as_u64()).sum();
+    anyhow::ensure!(
+        reread < cfg.resume_max_reread,
+        "refusing to resume: each turn re-reads the whole conversation, and this one has re-read {reread} tokens, past the limit of {} (resume_max_reread); start a fresh worker with a full prompt",
+        cfg.resume_max_reread
+    );
     // A resumed conversation stays on the model that holds it.
-    let model = a.model.or_else(|| {
-        let sid = a.resume.as_deref()?;
-        let rows = relay::worker::ledger_rows(p);
-        rows.iter().rev().find(|r| r["session"] == sid)?["model_id"].as_str().map(String::from)
-    });
+    let model = a.model.or_else(|| past.last()?["model_id"].as_str().map(String::from));
     let host_pool = match a.host {
         Host::Claude => "claude",
         Host::Agy => cfg.models.iter().find(|m| m.provider == Provider::Agy).map_or("agy", |m| m.pool.as_str()),

@@ -30,6 +30,9 @@ pub struct Config {
     pub min_left: f64,
     pub host_reserve: f64,
     pub worker_timeout_s: u64,
+    /// Tokens a kept conversation may have re-read (cache reads, summed from the ledger) before `work --resume`
+    /// refuses it.
+    pub resume_max_reread: u64,
     pub env_allow: Vec<String>,
     pub agy_allowed_requests: Vec<String>,
     pub agy_vendor_domains: Vec<String>,

@@ -4,6 +4,8 @@
 min_left = 0.10
 host_reserve = 0.30
 worker_timeout_s = 1800
+# Each turn of a resumed conversation re-reads all of it: past this many re-read tokens, `relay work --resume` refuses.
+resume_max_reread = 4_000_000
 env_allow = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
 # Requests from agy workers to vendor domains: only these host+path pairs are forwarded.
