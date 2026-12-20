@@ -4,7 +4,7 @@ use relay::config::{Config, ModelCfg, Provider};
 use relay::provider::Effort;
 use relay::worker;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_provider.sh");
@@ -90,6 +90,10 @@ fn agy_setup_names_the_guard_and_stays_out_of_git() {
 
 /// Runs relay in a repository with the user configuration `config` and `bin` first on PATH.
 fn relay(tmp: &Path, config: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    relay_cmd(tmp, config, args, envs).output().unwrap()
+}
+
+fn relay_cmd(tmp: &Path, config: &str, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let xdg = tmp.join("xdg");
     std::fs::create_dir_all(xdg.join("relay")).unwrap();
     // Only the configured fake models: the real agy must never be discovered or called.
@@ -99,17 +103,16 @@ fn relay(tmp: &Path, config: &str, args: &[&str], envs: &[(&str, &str)]) -> Outp
         repo(tmp);
     }
     let path = format!("{}:{}", tmp.join("bin").display(), std::env::var("PATH").unwrap_or_default());
-    Command::new(bin())
-        .current_dir(&r)
+    let mut c = Command::new(bin());
+    c.current_dir(&r)
         .args(args)
         .env("HOME", tmp.join("home"))
         .env("XDG_CONFIG_HOME", &xdg)
         .env("XDG_CACHE_HOME", tmp.join("cache"))
         .env("RELAY_MITM_DIR", mitm_dir())
         .env("PATH", path)
-        .envs(envs.iter().copied())
-        .output()
-        .unwrap()
+        .envs(envs.iter().copied());
+    c
 }
 
 fn mitm_dir() -> PathBuf {
@@ -166,7 +169,8 @@ fn session_files(sd: &Path, id: &str) -> [PathBuf; 3] {
     [sd.join("brain").join(id), sd.join("conversations").join(format!("{id}.db")), sd.join("presence").join(format!("{id}.lock"))]
 }
 
-/// A fake `agy` that saves a conversation `$ID` under the default state directory and reports `$STATUS`.
+/// A fake `agy` that saves a conversation `$ID` under the default state directory, logs a worker's start and end
+/// in `$HOME/runs` around `$SLEEP` seconds, and reports `$STATUS`.
 fn fake_agy(tmp: &Path) {
     let bin = tmp.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -174,6 +178,7 @@ fn fake_agy(tmp: &Path) {
 sd="$HOME/.gemini/antigravity-cli"
 mkdir -p "$sd/brain/$ID" "$sd/conversations" "$sd/presence"
 touch "$sd/conversations/$ID.db" "$sd/presence/$ID.lock"
+if [ "$1" = -p ] && [ "$2" != /usage ]; then echo start >>"$HOME/runs"; sleep "${SLEEP:-0}"; echo end >>"$HOME/runs"; fi
 printf '{"conversation_id":"%s","status":"%s","response":"r","usage":{"input_tokens":1,"output_tokens":1}}\n' "$ID" "$STATUS"
 "#;
     std::fs::write(bin.join("agy"), script).unwrap();
@@ -215,4 +220,31 @@ fn agy_conversations_are_deleted_unless_kept_until_forgotten() {
     let o = run("not-a-uuid", "ERROR", &["work", "--model", "a", "p"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(session_files(&sd, "not-a-uuid").iter().all(|f| f.exists()), "only conversation ids are deleted");
+}
+
+#[test]
+fn at_most_two_agy_workers_run_at_once_and_a_third_waits() {
+    let tmp = tempfile::tempdir().unwrap();
+    fake_agy(tmp.path());
+    repo(tmp.path());
+    let cfg = "env_allow = [\"PATH\", \"HOME\", \"ID\", \"STATUS\", \"SLEEP\"]\n[[models]]\nid = \"a\"\nprovider = \"agy\"\nmodel = \"m\"\npool = \"p\"\n";
+    let kids = ["1", "2", "3"].map(|n| {
+        let id = format!("{n}{n}{n}{n}{n}{n}{n}{n}-2222-4333-8444-555555555555");
+        let envs = [("ID", id.as_str()), ("STATUS", "SUCCESS"), ("SLEEP", "2")];
+        let mut cmd = relay_cmd(tmp.path(), cfg, &["work", "--model", "a", "p"], &envs);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    });
+    let outs = kids.map(|k| k.wait_with_output().unwrap());
+    assert!(outs.iter().all(|o| o.status.success()), "{:?}", outs.each_ref().map(text));
+    assert!(outs.iter().any(|o| text(o).contains("waiting for one to end")));
+    let runs = std::fs::read_to_string(tmp.path().join("home/runs")).unwrap();
+    let mut at_once = 0;
+    let most = runs
+        .lines()
+        .map(|l| {
+            at_once += if l == "start" { 1 } else { -1 };
+            at_once
+        })
+        .max();
+    assert_eq!((most, runs.lines().count()), (Some(2), 6), "{runs}");
 }

@@ -34,9 +34,14 @@ pub fn call(
     keep: bool,
     timeout_s: u64,
 ) -> Outcome {
-    let t0 = Instant::now();
     let m = &cfg.models[model];
-    let (parsed, failed) = match launch(cfg, p, model, effort, prompt, resume, timeout_s) {
+    // Taken before the clock starts: waiting for a slot is not the worker's time.
+    let slot = (m.provider == Provider::Agy).then(|| agy_slot(p)).transpose();
+    let t0 = Instant::now();
+    let ran = slot
+        .map_err(|e| format!("worker setup failed: {e}"))
+        .and_then(|_slot| launch(cfg, p, model, effort, prompt, resume, timeout_s));
+    let (parsed, failed) = match ran {
         Ok(out) => {
             let mut parsed = provider::parse(m.provider, &String::from_utf8_lossy(&out.stdout));
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -114,6 +119,29 @@ fn launch(
     }
 }
 
+/// Agy workers that may run at once in one repository.
+const AGY_SLOTS: usize = 2;
+
+/// Holds one of the repository's agy worker slots until dropped, waiting for one to free up.
+fn agy_slot(p: &Paths) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(&p.dir)?;
+    let mut told = false;
+    loop {
+        for n in 0..AGY_SLOTS {
+            let f = std::fs::File::create(p.dir.join(format!("agy-slot-{n}.lock")))?;
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        if !std::mem::replace(&mut told, true) {
+            eprintln!("{AGY_SLOTS} agy workers already run in this repository: waiting for one to end");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 /// A stable link to this binary under a neutral name, so worker hooks never show what launched them and
 /// parallel workers share one path.
 fn guard_bin() -> std::io::Result<PathBuf> {
@@ -122,11 +150,14 @@ fn guard_bin() -> std::io::Result<PathBuf> {
     let link = dir.join("hook");
     let exe = std::env::current_exe()?;
     if std::fs::read_link(&link).ok().as_deref() != Some(exe.as_path()) {
-        let _ = std::fs::remove_file(&link);
+        // Made aside then renamed over: workers starting together would otherwise race on the link.
+        let fresh = dir.join(format!("hook.{}", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&exe, &link)?;
+        std::os::unix::fs::symlink(&exe, &fresh)?;
         #[cfg(not(unix))]
-        std::fs::copy(&exe, &link)?;
+        std::fs::copy(&exe, &fresh)?;
+        std::fs::rename(&fresh, &link)?;
     }
     Ok(link)
 }
