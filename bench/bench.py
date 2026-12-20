@@ -29,10 +29,10 @@ ARMS = {
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
     "agents": ("Use relay, and run every worker with `relay work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
     "relay": ("Use relay.", False),
-    # `relay` rows ran the skill of commit 3e84532, whose workers started without the coordinator's context; `fork` and
-    # `fork-speed` run the skill as it is now.
+    # `relay` rows ran the skill of commit 3e84532, whose workers started without the coordinator's context; `fork` ran
+    # its efficient mode, archived as git tag efficient-mode; `fork-speed` runs the skill as it is now.
     "fork": ("Use relay.", False),
-    "fork-speed": ("Use relay in fast mode.", False),
+    "fork-speed": ("Use relay.", False),
     # One agent alone with the goals and working rules relay gives its coordinator and workers, so that relay's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
@@ -45,7 +45,7 @@ ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
 # tell what medium effort alone is worth.
 MEDIUM = {"tuned-medium", "fork-medium"}
 # The arms still in the running: the others lost clearly on every replayed task.
-CANDIDATES = ["fork", "tuned"]
+CANDIDATES = ["fork-speed", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
 DISPOSABLE = "This directory is a disposable copy made to compare ways of working: change nothing outside it, install nothing and restart no service."
 

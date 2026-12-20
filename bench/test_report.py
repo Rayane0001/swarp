@@ -25,12 +25,12 @@ with tempfile.TemporaryDirectory() as tmp:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         report.report(rows, readme)
-    efficient, fast = report.global_table(rows).splitlines()[2:]
-    assert efficient == "| efficient | 0.50 [0.50, 0.50] | 2.00 [2.00, 2.00] | 100% / 100% | 9.0 / 8.0 | 8.0 / 7.0 | 2 | 8 |", efficient
-    assert fast == "| fast | 0.25 [0.25, 0.25] | 4.00 [4.00, 4.00] | 50% / 100% | 8.0 / 8.0 | 7.0 / 7.0 | 1 | 4 |", fast
-    slow = rows + [row("d", "tuned", 100, 1.0), row("d", "fork", 200, 2.0)]
-    assert "| efficient | 0.79 [0.50, 2.00] |" in report.global_table(slow), "cases that differ must widen the range"
-    assert out.getvalue().rstrip().endswith(fast), "the report must end with the global table"
+    solo, relay = report.global_table(rows).splitlines()[2:]
+    assert solo == "| solo | 1.00 | 1.00 | 100% | 8.0 | 7.0 | 1 | 2 |", solo
+    assert relay == "| relay | 0.25 [0.25, 0.25] | 4.00 [4.00, 4.00] | 50% | 8.0 | 7.0 | 1 | 2 |", relay
+    slow = rows + [row("d", "tuned", 100, 1.0), row("d", "fork-speed", 200, 2.0)]
+    assert "| relay | 0.71 [0.25, 2.00] |" in report.global_table(slow), "cases that differ must widen the range"
+    assert out.getvalue().rstrip().endswith(relay), "the report must end with the global table"
     assert readme.read_text() == f"intro\n{report.START}\n{report.global_table(rows)}\n{report.END}\noutro\n"
 
     readme.write_text("no markers\n")

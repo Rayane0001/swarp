@@ -1,9 +1,10 @@
-"""Summarizes the rows of results.jsonl: per arm, relay against each other arm, and relay's modes against solo, the
+"""Summarizes the rows of results.jsonl: per arm, relay against each other arm, and relay against solo, the
 global table README.md shows between its two markers. It never imports bench.py, so reading results never starts a run."""
 import random, statistics
 
 START, END = "<!-- bench report -->", "<!-- /bench report -->"
-MODES = {"fork": "efficient", "fork-speed": "fast"}
+# The efficient mode (`fork`) is archived as git tag efficient-mode: relay has one mode, run by the `fork-speed` arm.
+MODES = {"fork-speed": "relay"}
 SOLO = "tuned"
 
 
@@ -72,23 +73,22 @@ def compare(rs, ours, draws=2000):
 
 
 def global_table(rs, draws=2000):
-    """Markdown, one row per relay mode against solo, on runs of the current coordinator model (the latest row's): earlier
-    models ran earlier versions of the skill, which no longer compare."""
+    """Markdown, solo then relay, on the tasks both ran with the current coordinator model (the latest row's): earlier
+    models ran earlier versions of the skill, which no longer compare. Time and quota are ratios to solo."""
     model = lambda r: next(w for line in r["agents"] for w in line.split() if w.startswith("claude-"))
     current = model(next(r for r in reversed(rs) if r["agents"]))
     rs = [r for r in rs if r["agents"] and model(r) == current]
-    lines = ["| relay mode | time / solo [95%] | quota / solo [95%] | checks pass, relay / solo | correctness, relay / solo "
-             "| quality, relay / solo | cases | runs |", "|---|---|---|---|---|---|---|---|"]
+    judged = lambda side, key: f"{avg(s[key] for r in side for s in r.get('judges', [])):.1f}"
+    ratio = lambda e, lo_hi: f"{e:.2f} [{lo_hi[0]:.2f}, {lo_hi[1]:.2f}]"
+    line = lambda name, side, time, cost, cases: (f"| {name} | {time} | {cost} | {avg(r['tests_pass'] for r in side):.0%} | "
+                                                  f"{judged(side, 'correctness')} | {judged(side, 'quality')} | {cases} | {len(side)} |")
+    lines = ["| | time [95%] | quota [95%] | checks pass | correctness /10 | quality /10 | cases | runs |", "|---|---|---|---|---|---|---|---|"]
     for arm, mode in MODES.items():
-        paired = [r for r in rs if r["arm"] in (arm, SOLO)]
-        for _, runs, (cost, time, _), ranges in contrasts(paired, arm, draws, cases=True):
-            sides = [[r for pair in runs.values() for r in pair[i]] for i in (0, 1)]
-            both = lambda f, fmt: " / ".join(format(f(side), fmt) for side in sides)
-            judged = lambda key: both(lambda side: avg(s[key] for r in side for s in r.get("judges", [])), ".1f")
-            ratio = lambda e, lo_hi: f"{e:.2f} [{lo_hi[0]:.2f}, {lo_hi[1]:.2f}]"
-            lines.append(f"| {mode} | {ratio(time, ranges[1])} | {ratio(cost, ranges[0])} | "
-                         f"{both(lambda side: avg(r['tests_pass'] for r in side), '.0%')} | {judged('correctness')} | "
-                         f"{judged('quality')} | {len(runs)} | {sum(map(len, sides))} |")
+        for _, runs, (cost, time, _), ranges in contrasts([r for r in rs if r["arm"] in (arm, SOLO)], arm, draws, cases=True):
+            ours, solo = ([r for pair in runs.values() for r in pair[i]] for i in (0, 1))
+            if len(lines) == 2:
+                lines.append(line("solo", solo, "1.00", "1.00", len(runs)))
+            lines.append(line(mode, ours, ratio(time, ranges[1]), ratio(cost, ranges[0]), len(runs)))
     return "\n".join(lines)
 
 
