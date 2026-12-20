@@ -138,7 +138,8 @@ fn work_prints_the_answer_and_falls_back_when_a_quota_runs_out() {
 
     let o = relay(tmp.path(), &cfg, &["usage"], &[]);
     let usage = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(usage.contains("one  2 calls (1 failed)") && usage.contains("two  1 calls (0 failed)"), "{usage}");
+    assert!(usage.starts_with("total  3 calls (1 failed)") && usage.lines().next().unwrap().ends_with("  0 sessions  $0.00"), "{usage}");
+    assert!(usage.contains("\none  2 calls (1 failed)") && usage.contains("\ntwo  1 calls (0 failed)"), "{usage}");
     assert_eq!(relay(tmp.path(), &cfg, &["work", "--model", "nope", "x"], &[]).status.code(), Some(2));
 }
 

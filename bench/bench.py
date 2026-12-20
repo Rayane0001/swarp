@@ -303,7 +303,8 @@ def run_arm(name, arm, rep, resumed=None):
     sid = res.get("session_id")
     usage = sh(["relay", "usage", sid], wt)[1].strip().splitlines() if sid else []
     # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after them.
-    spent = sum(float(c) for u in usage for c in re.findall(r"\$(\d+\.\d+)", u)[:1]) or res.get("total_cost_usd") or 0
+    agents = usage[1:] if usage and usage[0].startswith("total  ") else usage  # a relay before the total line prints none
+    spent = sum(float(c) for u in agents for c in re.findall(r"\$(\d+\.\d+)", u)[:1]) or res.get("total_cost_usd") or 0
     row = {
         "id": run_id, "task": name, "arm": arm, "rep": rep, "session": sid, "seconds": round(seconds) + (resumed["seconds"] if resumed else 0),
         "cost_usd": round(spent + m["relay_work_cost_usd"] - sum(r["cost_usd"] for r in past), 3), "turns": res.get("num_turns"),

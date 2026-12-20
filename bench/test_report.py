@@ -10,7 +10,7 @@ assert "bench" not in sys.modules, "report.py must never import bench.py"
 def row(task, arm, seconds, cost, model="claude-x-1", passed=True, score=8):
     return {"task": task, "arm": arm, "seconds": seconds, "cost_usd": cost, "tests_pass": passed, "added": 10,
             "judges": [{"correctness": score, "quality": score - 1, "note": ""}],
-            "agents": ["agent  model  effort  cost", f"coordinator  {model}  high  $0.71"]}
+            "agents": ["total  1 agents  $0.71", f"coordinator  {model} high  $0.71"]}
 
 
 rows = [row(t, "tuned", 100, 1.0) for t in "ab" for _ in range(2)]

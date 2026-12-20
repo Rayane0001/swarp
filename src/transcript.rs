@@ -113,8 +113,8 @@ fn share(part: f64, total: f64) -> f64 {
     if total > 0.0 { 100.0 * part / total } else { 0.0 }
 }
 
-/// One line per agent of a session, then what the session moved of the Claude windows.
-fn detail(cfg: &Config, file: &Path, quota: Option<&Path>) -> String {
+/// A session's total, then one line per agent and what the session moved of the Claude windows.
+fn detail(cfg: &Config, file: &Path, quota: Option<&Path>) -> (String, String) {
     let agents = read_session(file);
     let total: f64 = agents.iter().map(|a| cost(cfg, a)).sum();
     let mut out: String = agents
@@ -131,31 +131,43 @@ fn detail(cfg: &Config, file: &Path, quota: Option<&Path>) -> String {
     if let Some(moved) = quota.and_then(|d| crate::quota::session_moved(d, &id(file))) {
         out += &format!("{moved}\n");
     }
-    out
+    let sum = |f: &dyn Fn(&Agent) -> u64| agents.iter().map(f).sum::<u64>();
+    let span = agents.iter().map(|a| a.ended).max().unwrap_or(0) - agents.iter().map(|a| a.started).min().unwrap_or(0);
+    let all = format!(
+        "{} agents  {} turns  {} in  {} written  {} cached  {} out  ${total:.2}  {} s",
+        agents.len(), sum(&|a| a.turns as u64), sum(&|a| a.tokens[0]), sum(&|a| a.tokens[1] + a.tokens[2]), sum(&|a| a.tokens[3]), sum(&|a| a.tokens[4]), span.max(0)
+    );
+    (all, out)
 }
 
-/// One line for a session: its start and length, its coordinator, its workers, its cost and the coordinator's share.
-fn summary(cfg: &Config, file: &Path, quota: Option<&Path>) -> String {
+/// A session's cost, then its line: its start and length, its coordinator, its workers, its cost and the
+/// coordinator's share.
+fn summary(cfg: &Config, file: &Path, quota: Option<&Path>) -> (f64, String) {
     let agents = read_session(file);
     let total: f64 = agents.iter().map(|a| cost(cfg, a)).sum();
     let c = &agents[0];
     let moved = quota.and_then(|d| crate::quota::session_moved(d, &id(file))).unwrap_or_default();
-    format!(
+    let line = format!(
         "{:.8}  {}  {} s  {} {}  {} workers  ${total:.2}  coordinator {:.0}%  {moved}\n",
         id(file), crate::state::rfc3339(c.started.min(c.ended)), (c.ended - c.started).max(0), c.model, c.effort, agents.len() - 1, share(cost(cfg, c), total)
-    )
+    );
+    (total, line)
 }
 
-/// The last sessions run in `repo`, one line each, or every agent of the session whose id starts with `session`.
-/// `projects` is Claude Code's transcript directory; `quota` holds what the statusline tap recorded per session.
-pub fn report(cfg: &Config, projects: &Path, repo: &Path, quota: Option<&Path>, session: Option<&str>) -> Result<String> {
+/// The last sessions run in `repo`, one line each, or every agent of the session whose id starts with `session`:
+/// their total, then their lines. `projects` is Claude Code's transcript directory; `quota` holds what the statusline tap recorded per session.
+pub fn report(cfg: &Config, projects: &Path, repo: &Path, quota: Option<&Path>, session: Option<&str>) -> Result<(String, String)> {
     let files = session_files(projects, repo);
     match session {
         Some(prefix) => {
             let file = files.iter().rev().find(|f| id(f).starts_with(prefix)).with_context(|| format!("no session {prefix} in this repository"))?;
             Ok(detail(cfg, file, quota))
         }
-        None => Ok(files[files.len().saturating_sub(RECENT)..].iter().map(|f| summary(cfg, f, quota)).collect()),
+        None => {
+            let (costs, lines): (Vec<f64>, Vec<String>) = files[files.len().saturating_sub(RECENT)..].iter().map(|f| summary(cfg, f, quota)).unzip();
+            // Folded from 0.0: the sum of no cost is -0.0.
+            Ok((format!("{} sessions  ${:.2}", lines.len(), costs.iter().fold(0.0, |a, c| a + c)), lines.concat()))
+        }
     }
 }
 
@@ -190,12 +202,15 @@ mod tests {
 
         let report = |session| report(&cfg, home.path(), Path::new("/work/my.repo"), None, session);
         // Opus: 1 M written for an hour (2 × $4) and 1 M cached ($0.20). Sonnet: $2 in, $2.50 written, $10 out.
+        let (total, agents) = report(Some("abcd")).unwrap();
+        assert_eq!(total, "2 agents  3 turns  1000000 in  2000000 written  1000000 cached  1000000 out  $22.70  9 s");
         assert_eq!(
-            report(Some("abcd")).unwrap(),
+            agents,
             "coordinator  claude-opus-5-5 high  2 turns  0 in  1000000 written  1000000 cached  0 out  $8.20  36%  9 s\n\
              Add the parser [relay-worker]  claude-sonnet-5-5 high  1 turns  1000000 in  1000000 written  0 cached  1000000 out  $14.50  64%  0 s\n"
         );
-        assert_eq!(report(None).unwrap(), "abcd1234  2026-11-23T20:00:00Z  9 s  claude-opus-5-5 high  1 workers  $22.70  coordinator 36%  \n");
+        let listed = ("1 sessions  $22.70".to_string(), "abcd1234  2026-11-23T20:00:00Z  9 s  claude-opus-5-5 high  1 workers  $22.70  coordinator 36%  \n".to_string());
+        assert_eq!(report(None).unwrap(), listed);
         assert!(report(Some("ffff")).is_err());
     }
 }

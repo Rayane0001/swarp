@@ -19,8 +19,8 @@ enum Cmd {
     Work(WorkArgs),
     /// Delete a kept conversation, or all of them.
     Forget { session: String },
-    /// Tokens and time spent by `relay work` workers in this repository, per model, then its last Claude Code
-    /// sessions; with a session id (or its start), every agent of that session.
+    /// A total, then tokens and time spent by `relay work` workers in this repository, per model, then its last
+    /// Claude Code sessions; with a session id (or its start), a total, then every agent of that session.
     Usage { session: Option<String> },
     /// Show quota per pool.
     Quota,
@@ -87,8 +87,9 @@ fn main() -> ExitCode {
         Cmd::Usage { session } => repo().and_then(|(p, cfg)| {
             let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
             let quota = relay::quota::cache_dir();
-            let sessions = relay::transcript::report(&cfg, &home.join(".claude/projects"), &p.repo, quota.as_deref(), session.as_deref())?;
-            print!("{}{sessions}", if session.is_none() { usage(&p) } else { String::new() });
+            let (total, lines) = relay::transcript::report(&cfg, &home.join(".claude/projects"), &p.repo, quota.as_deref(), session.as_deref())?;
+            let work = if session.is_none() { usage(&p) } else { ["total".into(), String::new()] };
+            print!("{}  {total}\n{}{lines}", work[0], work[1]);
             Ok(ExitCode::SUCCESS)
         }),
         Cmd::Quota => repo().map(|(_, mut cfg)| {
@@ -181,7 +182,8 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
     unreachable!("the last candidate always returns")
 }
 
-fn usage(p: &Paths) -> String {
+/// The total of the `relay work` calls of this repository, then one line per model.
+fn usage(p: &Paths) -> [String; 2] {
     let mut per: BTreeMap<String, [u64; 6]> = BTreeMap::new();
     for r in relay::worker::ledger_rows(p) {
         let e = per.entry(r["model_id"].as_str().unwrap_or("?").to_string()).or_default();
@@ -191,9 +193,9 @@ fn usage(p: &Paths) -> String {
             *a += b;
         }
     }
-    per.iter()
-        .map(|(m, [c, f, i, o, k, s])| format!("{m}  {c} calls ({f} failed)  {i} in  {o} out  {k} cache  {s} s\n"))
-        .collect()
+    let line = |m: &str, [c, f, i, o, k, s]: [u64; 6]| format!("{m}  {c} calls ({f} failed)  {i} in  {o} out  {k} cache  {s} s");
+    let total = per.values().fold([0; 6], |t, v| std::array::from_fn(|n| t[n] + v[n]));
+    [line("total", total), per.iter().map(|(m, v)| line(m, *v) + "\n").collect()]
 }
 
 fn statusline(chain: Option<&str>) {
