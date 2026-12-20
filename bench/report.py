@@ -72,12 +72,15 @@ def compare(rs, ours, draws=2000):
 
 
 def global_table(rs, draws=2000):
-    """Markdown, one row per relay mode against solo, pairing runs of the same task and coordinator model."""
+    """Markdown, one row per relay mode against solo, on runs of the current coordinator model (the latest row's): earlier
+    models ran earlier versions of the skill, which no longer compare."""
     model = lambda r: next(w for line in r["agents"] for w in line.split() if w.startswith("claude-"))
+    current = model(next(r for r in reversed(rs) if r["agents"]))
+    rs = [r for r in rs if r["agents"] and model(r) == current]
     lines = ["| relay mode | time / solo [95%] | quota / solo [95%] | checks pass, relay / solo | correctness, relay / solo "
              "| quality, relay / solo | cases | runs |", "|---|---|---|---|---|---|---|---|"]
     for arm, mode in MODES.items():
-        paired = [{**r, "task": (r["task"], model(r))} for r in rs if r["arm"] in (arm, SOLO)]
+        paired = [r for r in rs if r["arm"] in (arm, SOLO)]
         for _, runs, (cost, time, _), ranges in contrasts(paired, arm, draws, cases=True):
             sides = [[r for pair in runs.values() for r in pair[i]] for i in (0, 1)]
             both = lambda f, fmt: " / ".join(format(f(side), fmt) for side in sides)
@@ -85,7 +88,7 @@ def global_table(rs, draws=2000):
             ratio = lambda e, lo_hi: f"{e:.2f} [{lo_hi[0]:.2f}, {lo_hi[1]:.2f}]"
             lines.append(f"| {mode} | {ratio(time, ranges[1])} | {ratio(cost, ranges[0])} | "
                          f"{both(lambda side: avg(r['tests_pass'] for r in side), '.0%')} | {judged('correctness')} | "
-                         f"{judged('quality')} | {len({t for t, _ in runs})} | {sum(map(len, sides))} |")
+                         f"{judged('quality')} | {len(runs)} | {sum(map(len, sides))} |")
     return "\n".join(lines)
 
 
