@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 //! What Claude Code sessions in a repository spent, read from their transcripts: the coordinator and each worker
 //! it started, with model, effort, tokens and cost at list prices. Transcripts hold each agent's own requests only:
 //! what a session spent beside them (web tools, permission checks) shows only in the cost Claude Code counted.
@@ -27,27 +28,56 @@ struct Agent {
 /// `counted` holds the messages of the agents read before: a fork's transcript opens with a copy of the message that
 /// started it.
 fn read_agent(path: &Path, name: String, counted: &mut HashSet<String>) -> Agent {
-    let mut a = Agent { name, started: i64::MAX, ..Default::default() };
-    let Ok(file) = std::fs::File::open(path) else { return a };
+    let mut a = Agent {
+        name,
+        started: i64::MAX,
+        ..Default::default()
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return a;
+    };
     // A message is logged once per content block: the last record of an id holds its usage.
     let mut messages: HashMap<String, [u64; 5]> = HashMap::new();
-    let lines = BufReader::new(file).lines().map_while(Result::ok).filter(|l| l.contains(r#""type":"assistant""#));
-    for r in lines.filter_map(|l| serde_json::from_str::<Value>(&l).ok()).filter(|r| r["type"] == "assistant") {
+    let lines = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| l.contains(r#""type":"assistant""#));
+    for r in lines
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .filter(|r| r["type"] == "assistant")
+    {
         let (m, u) = (&r["message"], &r["message"]["usage"]);
-        let Some(id) = m["id"].as_str().filter(|id| !counted.contains(*id)) else { continue };
+        let Some(id) = m["id"].as_str().filter(|id| !counted.contains(*id)) else {
+            continue;
+        };
         let n = |v: &Value| v.as_u64().unwrap_or(0);
         let writes = match &u["cache_creation"] {
-            Value::Object(c) => [n(&c["ephemeral_5m_input_tokens"]), n(&c["ephemeral_1h_input_tokens"])],
+            Value::Object(c) => [
+                n(&c["ephemeral_5m_input_tokens"]),
+                n(&c["ephemeral_1h_input_tokens"]),
+            ],
             _ => [n(&u["cache_creation_input_tokens"]), 0],
         };
-        messages.insert(id.into(), [n(&u["input_tokens"]), writes[0], writes[1], n(&u["cache_read_input_tokens"]), n(&u["output_tokens"])]);
+        messages.insert(
+            id.into(),
+            [
+                n(&u["input_tokens"]),
+                writes[0],
+                writes[1],
+                n(&u["cache_read_input_tokens"]),
+                n(&u["output_tokens"]),
+            ],
+        );
         if let Some(model) = m["model"].as_str().filter(|s| !s.starts_with('<')) {
             a.model = model.into();
         }
         if let Some(effort) = r["effort"].as_str() {
             a.effort = effort.into();
         }
-        if let Some(t) = r["timestamp"].as_str().and_then(crate::state::parse_rfc3339) {
+        if let Some(t) = r["timestamp"]
+            .as_str()
+            .and_then(crate::state::parse_rfc3339)
+        {
             (a.started, a.ended) = (a.started.min(t), a.ended.max(t));
         }
     }
@@ -74,7 +104,11 @@ fn read_session(file: &Path) -> Vec<Agent> {
             let meta = std::fs::read_to_string(p.with_extension("meta.json")).unwrap_or_default();
             let meta: Value = serde_json::from_str(&meta).unwrap_or_default();
             let field = |k: &str| meta[k].as_str().unwrap_or("?").to_string();
-            read_agent(&p, format!("{} [{}]", field("description"), field("agentType")), &mut counted)
+            read_agent(
+                &p,
+                format!("{} [{}]", field("description"), field("agentType")),
+                &mut counted,
+            )
         })
         .collect();
     workers.sort_by_key(|a| a.started);
@@ -84,7 +118,11 @@ fn read_session(file: &Path) -> Vec<Agent> {
 
 /// Transcripts of the sessions run in `repo`, oldest first.
 fn session_files(projects: &Path, repo: &Path) -> Vec<PathBuf> {
-    let slug: String = repo.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let slug: String = repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let mut files: Vec<_> = std::fs::read_dir(projects.join(slug))
         .into_iter()
         .flatten()
@@ -98,7 +136,12 @@ fn session_files(projects: &Path, repo: &Path) -> Vec<PathBuf> {
 
 /// Dollars at the list prices of `claude_prices`; a model of no listed family counts as 0.
 fn cost(cfg: &Config, a: &Agent) -> f64 {
-    let Some([input, read, output]) = cfg.claude_prices.iter().find(|(family, _)| a.model.contains(family.as_str())).map(|(_, p)| *p) else {
+    let Some([input, read, output]) = cfg
+        .claude_prices
+        .iter()
+        .find(|(family, _)| a.model.contains(family.as_str()))
+        .map(|(_, p)| *p)
+    else {
         return 0.0;
     };
     let [i, w5, w1, r, o] = a.tokens.map(|t| t as f64 / 1e6);
@@ -106,11 +149,18 @@ fn cost(cfg: &Config, a: &Agent) -> f64 {
 }
 
 fn id(file: &Path) -> String {
-    file.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    file.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn share(part: f64, total: f64) -> f64 {
-    if total > 0.0 { 100.0 * part / total } else { 0.0 }
+    if total > 0.0 {
+        100.0 * part / total
+    } else {
+        0.0
+    }
 }
 
 /// A session's total, then one line per agent and what the session moved of the Claude windows.
@@ -132,10 +182,17 @@ fn detail(cfg: &Config, file: &Path, quota: Option<&Path>) -> (String, String) {
         out += &format!("{moved}\n");
     }
     let sum = |f: &dyn Fn(&Agent) -> u64| agents.iter().map(f).sum::<u64>();
-    let span = agents.iter().map(|a| a.ended).max().unwrap_or(0) - agents.iter().map(|a| a.started).min().unwrap_or(0);
+    let span = agents.iter().map(|a| a.ended).max().unwrap_or(0)
+        - agents.iter().map(|a| a.started).min().unwrap_or(0);
     let all = format!(
         "{} agents  {} turns  {} in  {} written  {} cached  {} out  ${total:.2}  {} s",
-        agents.len(), sum(&|a| a.turns as u64), sum(&|a| a.tokens[0]), sum(&|a| a.tokens[1] + a.tokens[2]), sum(&|a| a.tokens[3]), sum(&|a| a.tokens[4]), span.max(0)
+        agents.len(),
+        sum(&|a| a.turns as u64),
+        sum(&|a| a.tokens[0]),
+        sum(&|a| a.tokens[1] + a.tokens[2]),
+        sum(&|a| a.tokens[3]),
+        sum(&|a| a.tokens[4]),
+        span.max(0)
     );
     (all, out)
 }
@@ -146,27 +203,56 @@ fn summary(cfg: &Config, file: &Path, quota: Option<&Path>) -> (f64, String) {
     let agents = read_session(file);
     let total: f64 = agents.iter().map(|a| cost(cfg, a)).sum();
     let c = &agents[0];
-    let moved = quota.and_then(|d| crate::quota::session_moved(d, &id(file))).unwrap_or_default();
+    let moved = quota
+        .and_then(|d| crate::quota::session_moved(d, &id(file)))
+        .unwrap_or_default();
     let line = format!(
         "{:.8}  {}  {} s  {} {}  {} workers  ${total:.2}  coordinator {:.0}%  {moved}\n",
-        id(file), crate::state::rfc3339(c.started.min(c.ended)), (c.ended - c.started).max(0), c.model, c.effort, agents.len() - 1, share(cost(cfg, c), total)
+        id(file),
+        crate::state::rfc3339(c.started.min(c.ended)),
+        (c.ended - c.started).max(0),
+        c.model,
+        c.effort,
+        agents.len() - 1,
+        share(cost(cfg, c), total)
     );
     (total, line)
 }
 
 /// The last sessions run in `repo`, one line each, or every agent of the session whose id starts with `session`:
 /// their total, then their lines. `projects` is Claude Code's transcript directory; `quota` holds what the statusline tap recorded per session.
-pub fn report(cfg: &Config, projects: &Path, repo: &Path, quota: Option<&Path>, session: Option<&str>) -> Result<(String, String)> {
+pub fn report(
+    cfg: &Config,
+    projects: &Path,
+    repo: &Path,
+    quota: Option<&Path>,
+    session: Option<&str>,
+) -> Result<(String, String)> {
     let files = session_files(projects, repo);
     match session {
         Some(prefix) => {
-            let file = files.iter().rev().find(|f| id(f).starts_with(prefix)).with_context(|| format!("no session {prefix} in this repository"))?;
+            let file = files
+                .iter()
+                .rev()
+                .find(|f| id(f).starts_with(prefix))
+                .with_context(|| format!("no session {prefix} in this repository"))?;
             Ok(detail(cfg, file, quota))
         }
         None => {
-            let (costs, lines): (Vec<f64>, Vec<String>) = files[files.len().saturating_sub(RECENT)..].iter().map(|f| summary(cfg, f, quota)).unzip();
+            let (costs, lines): (Vec<f64>, Vec<String>) = files
+                [files.len().saturating_sub(RECENT)..]
+                .iter()
+                .map(|f| summary(cfg, f, quota))
+                .unzip();
             // Folded from 0.0: the sum of no cost is -0.0.
-            Ok((format!("{} sessions  ${:.2}", lines.len(), costs.iter().fold(0.0, |a, c| a + c)), lines.concat()))
+            Ok((
+                format!(
+                    "{} sessions  ${:.2}",
+                    lines.len(),
+                    costs.iter().fold(0.0, |a, c| a + c)
+                ),
+                lines.concat(),
+            ))
         }
     }
 }
@@ -196,18 +282,31 @@ mod tests {
             + "{\"type\":\"user\"}\nnot json\n";
         std::fs::write(project.join("abcd1234-0000.jsonl"), coordinator).unwrap();
         // The worker is a fork: its transcript opens with the coordinator's message, which must count once.
-        let worker = record("m1", "claude-opus-5-5", cached, 1) + &record("w1", "claude-sonnet-5-5", r#"{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000}"#, 3);
+        let worker = record("m1", "claude-opus-5-5", cached, 1)
+            + &record(
+                "w1",
+                "claude-sonnet-5-5",
+                r#"{"input_tokens":1000000,"cache_creation_input_tokens":1000000,"output_tokens":1000000}"#,
+                3,
+            );
         std::fs::write(subagents.join("agent-a1.jsonl"), worker).unwrap();
-        std::fs::write(subagents.join("agent-a1.meta.json"), r#"{"description":"Add the parser","agentType":"relay-worker"}"#).unwrap();
+        std::fs::write(
+            subagents.join("agent-a1.meta.json"),
+            r#"{"description":"Add the parser","agentType":"swarp-worker"}"#,
+        )
+        .unwrap();
 
         let report = |session| report(&cfg, home.path(), Path::new("/work/my.repo"), None, session);
         // Opus: 1 M written for an hour (2 × $4) and 1 M cached ($0.20). Sonnet: $2 in, $2.50 written, $10 out.
         let (total, agents) = report(Some("abcd")).unwrap();
-        assert_eq!(total, "2 agents  3 turns  1000000 in  2000000 written  1000000 cached  1000000 out  $22.70  9 s");
+        assert_eq!(
+            total,
+            "2 agents  3 turns  1000000 in  2000000 written  1000000 cached  1000000 out  $22.70  9 s"
+        );
         assert_eq!(
             agents,
             "coordinator  claude-opus-5-5 high  2 turns  0 in  1000000 written  1000000 cached  0 out  $8.20  36%  9 s\n\
-             Add the parser [relay-worker]  claude-sonnet-5-5 high  1 turns  1000000 in  1000000 written  0 cached  1000000 out  $14.50  64%  0 s\n"
+             Add the parser [swarp-worker]  claude-sonnet-5-5 high  1 turns  1000000 in  1000000 written  0 cached  1000000 out  $14.50  64%  0 s\n"
         );
         let listed = ("1 sessions  $22.70".to_string(), "abcd1234  2026-11-23T20:00:00Z  9 s  claude-opus-5-5 high  1 workers  $22.70  coordinator 36%  \n".to_string());
         assert_eq!(report(None).unwrap(), listed);

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 380" role="img" aria-label="swarp: a coordinator agent and its forks write one request at once">
+<style>
+text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#191919} .sub{fill:#666666} .arm{fill:none;stroke-width:3;stroke-linecap:round}
+@media (prefers-color-scheme:dark){text{fill:#efefef} .sub{fill:#9c9c9c} .fill-bg{fill:#0d1117}.stroke-bg{stroke:#0d1117}.fill-line{fill:#30363d}.stroke-line{stroke:#30363d}.fill-ink{fill:#efefef}.stroke-ink{stroke:#efefef}.fill-ink2{fill:#9c9c9c}.stroke-ink2{stroke:#9c9c9c}.fill-s1{fill:#338ced}.stroke-s1{stroke:#338ced}.fill-s2{fill:#e76624}.stroke-s2{stroke:#e76624}.fill-node{fill:#161b22}.stroke-node{stroke:#161b22}}
+</style>
+<rect class="fill-bg stroke-line" width="920" height="380" rx="16" fill="#ffffff" stroke="#e4e4e4"/>
+<text x="44" y="150" font-size="50" font-weight="800" letter-spacing="-1">s<tspan class="fill-s1" fill="#257de0">warp</tspan></text>
+<text x="46" y="196" font-size="21">One coding request.</text>
+<text x="46" y="224" font-size="21">Several agents writing it at once.</text>
+<text x="46" y="268" font-size="15" class="sub">Claude Code · Codex · Antigravity · OpenCode · 0.75× the time</text>
+<path class="stroke-s1 arm" d="M650,190 Q715,130 734,45" stroke="#257de0"/>
+<rect class="fill-node stroke-s1" x="702" y="28" width="64" height="34" rx="17" fill="#f5f7fa" stroke="#257de0" stroke-width="2"/>
+<text x="734" y="50" font-size="14" text-anchor="middle">fork 1</text>
+<path class="stroke-s1 arm" d="M650,190 Q738,186 808,133" stroke="#257de0"/>
+<rect class="fill-node stroke-s1" x="776" y="116" width="64" height="34" rx="17" fill="#f5f7fa" stroke="#257de0" stroke-width="2"/>
+<text x="808" y="138" font-size="14" text-anchor="middle">fork 2</text>
+<path class="stroke-s1 arm" d="M650,190 Q720,243 808,247" stroke="#257de0"/>
+<rect class="fill-node stroke-s1" x="776" y="230" width="64" height="34" rx="17" fill="#f5f7fa" stroke="#257de0" stroke-width="2"/>
+<text x="808" y="252" font-size="14" text-anchor="middle">fork 3</text>
+<path class="stroke-s1 arm" d="M650,190 Q669,276 734,335" stroke="#257de0"/>
+<rect class="fill-node stroke-s1" x="702" y="318" width="64" height="34" rx="17" fill="#f5f7fa" stroke="#257de0" stroke-width="2"/>
+<text x="734" y="340" font-size="14" text-anchor="middle">fork 4</text>
+<path class="stroke-s2 arm" d="M650,190 Q585,250 566,335" stroke="#f47230"/>
+<rect class="fill-node stroke-s2" x="500" y="318" width="132" height="34" rx="17" fill="#f5f7fa" stroke="#f47230" stroke-width="2"/>
+<text x="566" y="340" font-size="14" text-anchor="middle">other provider</text>
+<path class="stroke-ink2 arm" d="M650,190 Q631,104 566,45" stroke="#666666" stroke-dasharray="2 7"/>
+<rect class="fill-node stroke-ink2" x="509" y="28" width="115" height="34" rx="17" fill="#f5f7fa" stroke="#666666" stroke-width="2"/>
+<text x="566" y="50" font-size="14" text-anchor="middle">shared board</text>
+<circle class="fill-s1" cx="650" cy="190" r="52" fill="#257de0"/>
+<text x="650" y="195" font-size="14" font-weight="700" text-anchor="middle" style="fill:#ffffff">coordinator</text>
+</svg>

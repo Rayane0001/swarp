@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 //! Quota readers (agy `/usage`, Claude statusline cache) and formatting.
 
 use crate::config::{Config, Provider};
@@ -24,14 +25,14 @@ pub struct Window {
 /// Windows per pool; a pool without windows has unknown quota.
 pub type QuotaView = HashMap<String, Vec<Window>>;
 
-/// Returns `$XDG_CACHE_HOME/relay` (falling back to the platform cache dir).
+/// Returns `$XDG_CACHE_HOME/swarp` (falling back to the platform cache dir).
 pub fn cache_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg).join("relay"));
+        return Some(PathBuf::from(xdg).join("swarp"));
     }
-    dirs::cache_dir().map(|d| d.join("relay"))
+    dirs::cache_dir().map(|d| d.join("swarp"))
 }
 
 fn parse_resets_at(v: &Value) -> Option<i64> {
@@ -55,7 +56,10 @@ pub fn parse_agy_usage(json: &str) -> HashMap<String, Vec<Window>> {
     let Ok(val) = serde_json::from_str::<Value>(json) else {
         return out;
     };
-    let Some(groups) = val.pointer("/command/data/groups").and_then(Value::as_array) else {
+    let Some(groups) = val
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+    else {
         return out;
     };
     for group in groups {
@@ -67,7 +71,11 @@ pub fn parse_agy_usage(json: &str) -> HashMap<String, Vec<Window>> {
         };
         let mut windows = Vec::new();
         for bucket in buckets {
-            if bucket.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+            if bucket
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let Some(win_name) = bucket.get("window").and_then(Value::as_str) else {
@@ -98,7 +106,10 @@ fn claude_windows(limits: &Value) -> Vec<Window> {
         .into_iter()
         .filter_map(|(key, name)| {
             let entry = limits.get(key)?.as_object()?;
-            let used = entry.get("used_percentage").and_then(Value::as_f64).filter(|f| f.is_finite());
+            let used = entry
+                .get("used_percentage")
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite());
             Some(Window {
                 name: name.to_string(),
                 left: used.map(|u| (1.0 - u / 100.0).clamp(0.0, 1.0)),
@@ -110,7 +121,8 @@ fn claude_windows(limits: &Value) -> Vec<Window> {
 
 /// Parses Claude statusline JSON (raw or cached) into `"5h"` / `"7d"` windows.
 pub fn parse_claude_cache(json: &str) -> Vec<Window> {
-    serde_json::from_str::<Value>(json).map_or_else(|_| Vec::new(), |v| claude_windows(&v["rate_limits"]))
+    serde_json::from_str::<Value>(json)
+        .map_or_else(|_| Vec::new(), |v| claude_windows(&v["rate_limits"]))
 }
 
 /// What the statuslines of session `id` recorded in `dir`: how far each Claude window moved between the first and
@@ -119,14 +131,23 @@ pub fn parse_claude_cache(json: &str) -> Vec<Window> {
 pub fn session_moved(dir: &Path, id: &str) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join("sessions").join(format!("{id}.json"))).ok()?;
     let seen: Value = serde_json::from_str(&raw).ok()?;
-    let used = |w: &Window| w.left.map_or("?".into(), |l| format!("{:.0}%", (1.0 - l) * 100.0));
+    let used = |w: &Window| {
+        w.left
+            .map_or("?".into(), |l| format!("{:.0}%", (1.0 - l) * 100.0))
+    };
     let last = claude_windows(&seen["last"]);
     let moved = claude_windows(&seen["first"]).into_iter().filter_map(|a| {
         let b = last.iter().find(|b| b.name == a.name)?;
-        let reset = if a.resets_at == b.resets_at { "" } else { " after a reset" };
+        let reset = if a.resets_at == b.resets_at {
+            ""
+        } else {
+            " after a reset"
+        };
         Some(format!("{} {} → {}{reset}", a.name, used(&a), used(b)))
     });
-    let cost = seen["cost"].as_f64().map(|c| format!("${c:.2} counted by Claude Code"));
+    let cost = seen["cost"]
+        .as_f64()
+        .map(|c| format!("${c:.2} counted by Claude Code"));
     Some(moved.chain(cost).collect::<Vec<_>>().join("  "))
 }
 
@@ -148,7 +169,17 @@ pub fn read_claude(dir: &Path, now: i64) -> Vec<Window> {
     // statusline or a bench run reads it anew.
     parse_claude_cache(&raw)
         .into_iter()
-        .map(|w| if w.resets_at.is_some_and(|r| r <= now) { Window { left: Some(1.0), resets_at: None, ..w } } else { w })
+        .map(|w| {
+            if w.resets_at.is_some_and(|r| r <= now) {
+                Window {
+                    left: Some(1.0),
+                    resets_at: None,
+                    ..w
+                }
+            } else {
+                w
+            }
+        })
         .collect()
 }
 
@@ -183,8 +214,13 @@ pub fn record_claude_statusline(raw: &[u8]) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    let cached = std::fs::read_to_string(dir.join("claude-usage.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let rate_limits = &no_older(cached.as_ref().map_or(&Value::Null, |c| &c["rate_limits"]), rate_limits);
+    let cached = std::fs::read_to_string(dir.join("claude-usage.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let rate_limits = &no_older(
+        cached.as_ref().map_or(&Value::Null, |c| &c["rate_limits"]),
+        rate_limits,
+    );
     let payload = serde_json::json!({
         "at": crate::state::now(),
         "rate_limits": rate_limits,
@@ -192,9 +228,14 @@ pub fn record_claude_statusline(raw: &[u8]) {
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = write_atomic(&dir.join("claude-usage.json"), &bytes);
     }
-    if let Some(id) = val["session_id"].as_str().filter(|s| crate::worker::is_uuid(s)) {
+    if let Some(id) = val["session_id"]
+        .as_str()
+        .filter(|s| crate::worker::is_uuid(s))
+    {
         let path = dir.join("sessions").join(format!("{id}.json"));
-        let known = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let known = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
         let seen: Value = known.unwrap_or_else(|| serde_json::json!({"first": rate_limits}));
         let now = serde_json::json!({"first": seen["first"], "last": rate_limits, "cost": val["cost"]["total_cost_usd"]});
         if seen != now {
@@ -209,8 +250,11 @@ pub fn clear_advice(raw: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(raw).ok()?;
     let transcript = std::fs::read_to_string(val["transcript_path"].as_str()?).ok()?;
     // Unescaped quotes match only compaction records, never the same text quoted inside a message.
-    let compactions = transcript.matches(r#""subtype":"compact_boundary""#).count();
-    (compactions >= CLEAR_AFTER_COMPACTIONS).then(|| format!("\x1b[1;31m{compactions} compactions: /clear before the next task\x1b[0m"))
+    let compactions = transcript
+        .matches(r#""subtype":"compact_boundary""#)
+        .count();
+    (compactions >= CLEAR_AFTER_COMPACTIONS)
+        .then(|| format!("\x1b[1;31m{compactions} compactions: /clear before the next task\x1b[0m"))
 }
 
 /// `new` limits, except windows that `cached` shows further used before the same reset: a newly started session
@@ -219,7 +263,9 @@ fn no_older(cached: &Value, new: &Value) -> Value {
     let mut out = new.clone();
     for key in ["five_hour", "seven_day"] {
         let (c, n) = (&cached[key], &new[key]);
-        if c["resets_at"] == n["resets_at"] && c["used_percentage"].as_f64() > n["used_percentage"].as_f64() {
+        if c["resets_at"] == n["resets_at"]
+            && c["used_percentage"].as_f64() > n["used_percentage"].as_f64()
+        {
             out[key] = c.clone();
         }
     }
@@ -229,19 +275,41 @@ fn no_older(cached: &Value, new: &Value) -> Value {
 /// Runs `agy <args>` through the egress filter and returns its stdout, or `None` on any failure.
 fn run_agy(cfg: &Config, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("agy");
-    cmd.args(args).stdin(Stdio::null()).env_clear().envs(crate::provider::env_for(cfg, Provider::Agy));
-    let ctl = crate::worker::neutral_tempdir().ok()?;
-    cmd.envs(crate::proxy::env(&cfg.agy_allowed_requests, &cfg.agy_vendor_domains, ctl.path()).ok()?);
-    let out = crate::process::run_detached(cmd, None, 60, ctl.path()).ok()??;
-    out.status.success().then_some(out.stdout).and_then(|o| String::from_utf8(o).ok())
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .env_clear()
+        .envs(crate::provider::env_for(cfg, Provider::Agy));
+    let ctl = crate::worker::private_tempdir().ok()?;
+    cmd.envs(
+        crate::proxy::env(
+            &cfg.agy_allowed_requests,
+            &cfg.agy_vendor_domains,
+            ctl.path(),
+        )
+        .ok()?,
+    );
+    let out = crate::process::output_timeout(cmd, 60).ok()??;
+    out.status
+        .success()
+        .then_some(out.stdout)
+        .and_then(|o| String::from_utf8(o).ok())
 }
 
 /// `agy <args>` output cached in `dir/<file>` for `ttl` seconds while `ok` accepts it; a failed refresh falls back
 /// to the stale cache.
-fn agy_cached(cfg: &Config, dir: Option<&Path>, args: &[&str], file: &str, ttl: i64, ok: impl Fn(&str) -> bool) -> Option<String> {
+fn agy_cached(
+    cfg: &Config,
+    dir: Option<&Path>,
+    args: &[&str],
+    file: &str,
+    ttl: i64,
+    ok: impl Fn(&str) -> bool,
+) -> Option<String> {
     let path = dir.map(|d| d.join(file));
     let cached = path.as_ref().and_then(|p| {
-        let age = crate::state::now().saturating_sub(system_time_to_unix(std::fs::metadata(p).ok()?.modified().ok()?));
+        let age = crate::state::now().saturating_sub(system_time_to_unix(
+            std::fs::metadata(p).ok()?.modified().ok()?,
+        ));
         Some((age, std::fs::read_to_string(p).ok()?))
     });
     if let Some((age, raw)) = &cached
@@ -266,9 +334,19 @@ fn agy_usage(cfg: &Config, dir: Option<&Path>, now: i64) -> Option<String> {
     let ok = |raw: &str| {
         let parsed = parse_agy_usage(raw);
         !parsed.is_empty()
-            && !parsed.values().flatten().any(|w| w.left.is_some_and(|l| l < 0.5) && w.resets_at.is_some_and(|r| r <= now))
+            && !parsed
+                .values()
+                .flatten()
+                .any(|w| w.left.is_some_and(|l| l < 0.5) && w.resets_at.is_some_and(|r| r <= now))
     };
-    agy_cached(cfg, dir, &["-p", "/usage", "--output-format", "json"], "agy-usage.json", AGY_TTL_S, ok)
+    agy_cached(
+        cfg,
+        dir,
+        &["-p", "/usage", "--output-format", "json"],
+        "agy-usage.json",
+        AGY_TTL_S,
+        ok,
+    )
 }
 
 fn read_agy(cfg: &Config, dir: Option<&Path>, now: i64) -> HashMap<String, Vec<Window>> {
@@ -281,8 +359,16 @@ pub fn add_agy_models(cfg: &mut Config) {
         return;
     }
     let dir = cache_dir();
-    let list = agy_cached(cfg, dir.as_deref(), &["models"], "agy-models.txt", MODELS_TTL_S, |raw| raw.contains('\t'));
-    let (Some(list), Some(usage)) = (list, agy_usage(cfg, dir.as_deref(), crate::state::now())) else {
+    let list = agy_cached(
+        cfg,
+        dir.as_deref(),
+        &["models"],
+        "agy-models.txt",
+        MODELS_TTL_S,
+        |raw| raw.contains('\t'),
+    );
+    let (Some(list), Some(usage)) = (list, agy_usage(cfg, dir.as_deref(), crate::state::now()))
+    else {
         return;
     };
     let found = crate::config::agy_families(&list, &usage, &cfg.agy_exclude);
@@ -294,20 +380,37 @@ pub fn add_agy_models(cfg: &mut Config) {
 /// Returns a report and whether everything passed.
 pub fn doctor(cfg: &Config) -> (String, bool) {
     let version = |bin: &str| {
-        Command::new(bin).arg("--version").output().ok().map_or("missing".into(), |o| {
-            String::from_utf8_lossy(&o.stdout).trim().to_string()
-        })
+        Command::new(bin)
+            .arg("--version")
+            .output()
+            .ok()
+            .map_or("missing".into(), |o| {
+                String::from_utf8_lossy(&o.stdout).trim().to_string()
+            })
     };
-    let log = dirs::state_dir().or_else(dirs::data_local_dir).map(|d| d.join("relay/egress-denied.log"));
-    let read_log = || log.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    let log = dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .map(|d| d.join("swarp/egress-denied.log"));
+    let read_log = || {
+        log.as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default()
+    };
     let before = read_log().len();
     let pools = read_agy(cfg, None, crate::state::now()).len();
     let after = read_log();
-    let denied = String::from_utf8_lossy(after.get(before..).unwrap_or_default()).trim().to_string();
+    let denied = String::from_utf8_lossy(after.get(before..).unwrap_or_default())
+        .trim()
+        .to_string();
     let ok = pools > 0;
-    let mut report = format!("claude {}\nagy {}\nagy usage: {pools} pools\n", version("claude"), version("agy"));
+    let mut report = format!(
+        "claude {}\nagy {}\nagy usage: {pools} pools\n",
+        version("claude"),
+        version("agy")
+    );
     if !denied.is_empty() {
-        report += &format!("blocked requests (add to agy_allowed_requests if usage fails):\n{denied}\n");
+        report +=
+            &format!("blocked requests (add to agy_allowed_requests if usage fails):\n{denied}\n");
     }
     (report, ok)
 }
@@ -317,15 +420,26 @@ pub fn read_all(cfg: &Config) -> QuotaView {
     let now = crate::state::now();
     let dir = cache_dir();
     let uses = |p| cfg.models.iter().any(|m| m.provider == p);
-    let claude = if uses(Provider::Claude) { dir.as_deref().map(|d| read_claude(d, now)).unwrap_or_default() } else { Vec::new() };
-    let agy = if uses(Provider::Agy) { read_agy(cfg, dir.as_deref(), now) } else { HashMap::new() };
+    let claude = if uses(Provider::Claude) {
+        dir.as_deref()
+            .map(|d| read_claude(d, now))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let agy = if uses(Provider::Agy) {
+        read_agy(cfg, dir.as_deref(), now)
+    } else {
+        HashMap::new()
+    };
     cfg.models
         .iter()
         .map(|m| {
             let windows = match m.provider {
                 Provider::Claude => claude.clone(),
                 Provider::Agy => agy.get(&m.pool).cloned().unwrap_or_default(),
-                Provider::Fake => Vec::new(),
+                // Codex reports no quota to a headless run: its pool counts as unknown.
+                Provider::Codex | Provider::Fake => Vec::new(),
             };
             (m.pool.clone(), windows)
         })
@@ -337,7 +451,10 @@ fn local_hhmm(ts: i64) -> String {
     // SAFETY: `tm` is integers and a pointer that libc fills, and both references outlive the call.
     let tm = unsafe {
         let mut tm = std::mem::zeroed::<libc::tm>();
-        assert!(!libc::localtime_r(&(ts as libc::time_t), &mut tm).is_null(), "no local time for {ts}");
+        assert!(
+            !libc::localtime_r(&(ts as libc::time_t), &mut tm).is_null(),
+            "no local time for {ts}"
+        );
         tm
     };
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
@@ -362,7 +479,14 @@ pub fn format_view(q: &QuotaView) -> String {
         .into_iter()
         .map(|(pool, ws)| {
             let mut parts: Vec<String> = ws.iter().map(format_window).collect();
-            parts.push((if ws.is_empty() { "[unknown]" } else { "[vendor]" }).into());
+            parts.push(
+                (if ws.is_empty() {
+                    "[unknown]"
+                } else {
+                    "[vendor]"
+                })
+                .into(),
+            );
             format!("{pool}  {}\n", parts.join("  "))
         })
         .collect()
@@ -375,10 +499,17 @@ mod tests {
     #[test]
     fn format_view_sorts_pools() {
         let mut q = QuotaView::new();
-        let w = Window { name: "5h".into(), left: Some(0.5), resets_at: None };
+        let w = Window {
+            name: "5h".into(),
+            left: Some(0.5),
+            resets_at: None,
+        };
         q.insert("z-pool".into(), vec![w]);
         q.insert("a-pool".into(), vec![]);
-        assert_eq!(format_view(&q), "a-pool  [unknown]\nz-pool  5h 50% left  [vendor]\n");
+        assert_eq!(
+            format_view(&q),
+            "a-pool  [unknown]\nz-pool  5h 50% left  [vendor]\n"
+        );
     }
 
     #[test]
@@ -391,7 +522,10 @@ mod tests {
         std::fs::write(&path, format!("{boundary}\n{quoted}\n")).unwrap();
         assert_eq!(clear_advice(line().as_bytes()), None);
         std::fs::write(&path, format!("{boundary}\n{quoted}\n{boundary}\n")).unwrap();
-        assert_eq!(clear_advice(line().as_bytes()).as_deref(), Some("\x1b[1;31m2 compactions: /clear before the next task\x1b[0m"));
+        assert_eq!(
+            clear_advice(line().as_bytes()).as_deref(),
+            Some("\x1b[1;31m2 compactions: /clear before the next task\x1b[0m")
+        );
         assert_eq!(clear_advice(b"{}"), None);
     }
 
@@ -400,7 +534,10 @@ mod tests {
         let w = |used: f64, reset: i64| serde_json::json!({"used_percentage": used, "resets_at": reset});
         let cached = serde_json::json!({"five_hour": w(56.0, 100), "seven_day": w(8.0, 900)});
         let new = serde_json::json!({"five_hour": w(4.0, 100), "seven_day": w(1.0, 1600)});
-        assert_eq!(no_older(&cached, &new), serde_json::json!({"five_hour": w(56.0, 100), "seven_day": w(1.0, 1600)}));
+        assert_eq!(
+            no_older(&cached, &new),
+            serde_json::json!({"five_hour": w(56.0, 100), "seven_day": w(1.0, 1600)})
+        );
         assert_eq!(no_older(&Value::Null, &new), new);
     }
 
@@ -409,7 +546,10 @@ mod tests {
         let j = r#"{"rate_limits":{"five_hour":{"used_percentage":25,"resets_at":"2026-11-14T17:54:16Z"},"seven_day":{"used_percentage":50,"resets_at":1795201200}}}"#;
         let ws = parse_claude_cache(j);
         assert_eq!(ws.len(), 2);
-        assert_eq!(ws[0].resets_at, crate::state::parse_rfc3339("2026-11-14T17:54:16Z"));
+        assert_eq!(
+            ws[0].resets_at,
+            crate::state::parse_rfc3339("2026-11-14T17:54:16Z")
+        );
         assert_eq!(ws[1].resets_at, Some(1795201200));
     }
 }

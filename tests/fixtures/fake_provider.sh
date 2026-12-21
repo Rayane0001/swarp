@@ -1,7 +1,8 @@
 #!/bin/sh
-# Fake worker CLI for tests: prompt on stdin, model in RELAY_MODEL; prints agy-shaped JSON.
+# Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+# Fake worker CLI for tests: prompt on stdin, model in SWARP_MODEL; prints agy-shaped JSON.
 prompt=$(cat)
-printf '%s\n%s\n' "$RELAY_MODEL" "$prompt" > seen.txt
+printf '%s\n%s\n' "$SWARP_MODEL" "$prompt" > seen.txt
 [ -n "$FAKE_SLEEP" ] && sleep "$FAKE_SLEEP"
 if [ -n "$FAKE_GARBAGE" ]; then echo "garbage output"; exit 1; fi
 if [ -n "$FAKE_LIMIT" ]; then

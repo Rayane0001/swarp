@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Compares four ways of working on the same real tasks: cost at list prices, wall time and quality.
+# Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+"""Compares ways of working on the same real tasks: cost at list prices, wall time and quality.
+
+Tasks are read from bench/tasks.toml, which is not published: each of its tables names a `repo` and either a `prompt`
+with a `handoff` file, or a `commit` to replay with its `plan` and `sections`.
 
   bench.py run TASK REP [ARM...]   runs the candidate arms, or those named, on TASK (tasks.toml) and appends one row per run to
                           results.jsonl
@@ -7,8 +11,8 @@
   bench.py say RUN TEXT     sends TEXT to a running run, as the owner adding an instruction mid-task
   bench.py judge TASK     scores every run of TASK blind, in one judgment so that their scores compare; each call adds one
   bench.py chain TASK     starts every arm of TASK from the winner of the task it runs `after`
-  bench.py report         averages per arm, overall and per task, and relay against each other arm with 95% ranges,
-                          ending with relay's modes against solo, which it writes into README.md (report.py)
+  bench.py report         averages per arm, overall and per task, and swarp against each other arm with 95% ranges,
+                          ending with swarp's modes against solo, which it writes into README.md (report.py)
 
 Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
 line of the brief, access to the Agent tool and the effort differ. Fable never runs a helper: the skill starts them on Opus.
@@ -19,7 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results.jsonl"
-WORK = Path.home() / ".cache/relay-bench"
+WORK = Path.home() / ".cache/swarp-bench"
 # shortcut: two runs at once fit this machine's memory with their cargo builds; raise on a larger machine.
 JOBS = 2
 TIMEOUT_S = 3600
@@ -27,13 +31,13 @@ MODEL = "fable"  # the coder of every arm; the judge and the reviewers stay on O
 ARMS = {
     "solo": ("Do all the work yourself.", True),
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
-    "agents": ("Use relay, and run every worker with `relay work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
-    "relay": ("Use relay.", False),
-    # `relay` rows ran the skill of commit 3e84532, whose workers started without the coordinator's context; `fork` ran
-    # its efficient mode, archived as git tag efficient-mode; `fork-speed` runs the skill as it is now.
-    "fork": ("Use relay.", False),
-    "fork-speed": ("Use relay.", False),
-    # One agent alone with the goals and working rules relay gives its coordinator and workers, so that relay's gain is
+    "agents": ("Use swarp, and run every worker with `swarp work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
+    "swarp": ("Use swarp.", False),
+    # `swarp` rows ran an early skill whose workers started without the coordinator's context; `fork` ran an abandoned
+    # mode that favoured quota; `fork-speed` runs the skill as it is now.
+    "fork": ("Use swarp.", False),
+    "fork-speed": ("Use swarp.", False),
+    # One agent alone with the goals and working rules swarp gives its coordinator and workers, so that swarp's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
               "stay correct and readable. Read only what the change needs, let only failures and the last lines of command "
@@ -99,7 +103,7 @@ def setup(t, wt):
         # The owner's uncommitted work stays out, ignored build state stays in; `pin` keeps every arm on one commit.
         git(wt, "reset", "-q", "--hard", t.get("pin", "HEAD"))
         git(wt, "clean", "-qfd")
-        shutil.rmtree(wt / ".relay", ignore_errors=True)  # the project's own `relay work` ledger and saved sessions
+        shutil.rmtree(wt / ".swarp", ignore_errors=True)  # the project's own `swarp work` ledger and saved sessions
         for r in git(wt, "remote").split():
             git(wt, "remote", "remove", r)
         for s in t.get("siblings", []):
@@ -115,7 +119,7 @@ def setup(t, wt):
             subprocess.run(["cp", "-r", "--reflink=auto", str(t["repo"] / "target"), str(wt)], check=True)
     # Workers on the coordinator's own pool are refused below `host_reserve`; the Claude window is the only pool here.
     # The file stays out of every measurement.
-    (wt / "relay.toml").write_text("host_reserve = 0.10\n")
+    (wt / "swarp.toml").write_text("host_reserve = 0.10\n")
     sh("cargo test --no-run -q", wt)  # warms the build before the clock starts; a replay's new tests cannot compile yet
     return git(wt, "rev-parse", "HEAD").strip()
 
@@ -145,17 +149,17 @@ def fingerprint(paths):
 
 
 def measure(t, wt, base):
-    """Checks, test integrity and diff size of the finished tree, and what `relay work` workers spent."""
+    """Checks, test integrity and diff size of the finished tree, and what `swarp work` workers spent."""
     code, out = sh(t.get("check", "cargo test -q"), wt, 1800)
     _, clippy = sh("cargo clippy -q --all-targets", wt, 1800)
     untouched = all((wt / f).exists() and (wt / f).read_text() == git(t["repo"], "show", f"{t['commit']}:{f}") for f in t["tests"])
     git(wt, "add", "-A")
-    scope = ["--", ".", *(f":(exclude){f}" for f in t["tests"]), ":(exclude)relay.toml"]
+    scope = ["--", ".", *(f":(exclude){f}" for f in t["tests"]), ":(exclude)swarp.toml"]
     patch = git(wt, "diff", "--cached", "--binary", base, *scope)
     stat = git(wt, "diff", "--cached", "--shortstat", base, *scope)
     changed = [wt / f for f in git(wt, "diff", "--cached", "--name-only", base, *scope).split()]
     count = lambda word: int(m[1]) if (m := re.search(rf"(\d+) {word}", stat)) else 0
-    ledger_file = wt / ".relay/ledger.jsonl"
+    ledger_file = wt / ".swarp/ledger.jsonl"
     ledger = [json.loads(l) for l in ledger_file.read_text().splitlines()] if ledger_file.exists() else []
     return patch, {
         "tests_pass": code == 0 and untouched,
@@ -165,8 +169,8 @@ def measure(t, wt, base):
         "added": count("insertion"),
         "removed": count("deletion"),
         "largest_file": max((len(f.read_bytes().splitlines()) for f in changed if f.is_file()), default=0),
-        "relay_work_calls": len(ledger),
-        "relay_work_cost_usd": sum(r.get("cost_usd") or 0 for r in ledger),
+        "swarp_work_calls": len(ledger),
+        "swarp_work_cost_usd": sum(r.get("cost_usd") or 0 for r in ledger),
         "agy_tokens": sum(r["input_tokens"] + r["output_tokens"] for r in ledger if not r["model_id"].startswith("claude")),
     }
 
@@ -178,12 +182,12 @@ def result(stdout):
 
 
 def record_quota(log):
-    """Hands a run's latest Claude window readings to relay's quota record, which only an interactive statusline feeds
-    otherwise: without it `relay quota`, the wait before each run and the usage guard see nothing."""
+    """Hands a run's latest Claude window readings to swarp's quota record, which only an interactive statusline feeds
+    otherwise: without it `swarp quota`, the wait before each run and the usage guard see nothing."""
     # Some readings carry only a status, no windows: the latest one that has them counts.
     w = json.loads(next(l for l in reversed(log.splitlines()) if '"unifiedWindows"' in l))["rate_limit_info"]["unifiedWindows"]
     limits = {k: {"used_percentage": round(w[k]["utilization"] * 100), "resets_at": w[k]["resetsAt"]} for k in ("five_hour", "seven_day") if k in w}
-    subprocess.run(["relay", "statusline"], input=json.dumps({"rate_limits": limits}), capture_output=True, text=True, check=True)
+    subprocess.run(["swarp", "statusline"], input=json.dumps({"rate_limits": limits}), capture_output=True, text=True, check=True)
 
 
 def converse(cmd, wt, env, t, run_id, fill):
@@ -278,7 +282,7 @@ def run_arm(name, arm, rep, resumed=None):
         cmd[2], cmd[3:3] = f"Continue. {UNATTENDED} {DISPOSABLE}", ["--resume", resumed["session"]]
     # A run starts only on 40% of the 5-hour window and a quarter of the week, and the usage guard stops every bench unit
     # at 25% of the window left: the owner's own sessions keep the rest (owner, 2026-12-19).
-    while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("relay quota", HERE)[1], re.M)) and (int(q[1]) < 40 or int(q[2]) < 25):
+    while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("swarp quota", HERE)[1], re.M)) and (int(q[1]) < 40 or int(q[2]) < 25):
         time.sleep(60)
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
     try:
@@ -298,16 +302,16 @@ def run_arm(name, arm, rep, resumed=None):
     patch, m = measure(t, wt, base)
     (WORK / f"{run_id}.patch").write_text(patch)
     # Its commits too, so that a winner joins the project one commit per step, as the run made them.
-    (WORK / f"{run_id}.mbox").write_text(git(wt, "format-patch", "--stdout", "--binary", f"{base}..HEAD", "--", ".", ":(exclude)relay.toml"))
-    (WORK / f"{run_id}.rest.patch").write_text(git(wt, "diff", "--cached", "--binary", "HEAD", "--", ".", ":(exclude)relay.toml"))  # left uncommitted
+    (WORK / f"{run_id}.mbox").write_text(git(wt, "format-patch", "--stdout", "--binary", f"{base}..HEAD", "--", ".", ":(exclude)swarp.toml"))
+    (WORK / f"{run_id}.rest.patch").write_text(git(wt, "diff", "--cached", "--binary", "HEAD", "--", ".", ":(exclude)swarp.toml"))  # left uncommitted
     sid = res.get("session_id")
-    usage = sh(["relay", "usage", sid], wt)[1].strip().splitlines() if sid else []
+    usage = sh(["swarp", "usage", sid], wt)[1].strip().splitlines() if sid else []
     # Usage covers the whole conversation, earlier runs included: a continued run pays only what came after them.
-    agents = usage[1:] if usage and usage[0].startswith("total  ") else usage  # a relay before the total line prints none
+    agents = usage[1:] if usage and usage[0].startswith("total  ") else usage  # a swarp before the total line prints none
     spent = sum(float(c) for u in agents for c in re.findall(r"\$(\d+\.\d+)", u)[:1]) or res.get("total_cost_usd") or 0
     row = {
         "id": run_id, "task": name, "arm": arm, "rep": rep, "session": sid, "seconds": round(seconds) + (resumed["seconds"] if resumed else 0),
-        "cost_usd": round(spent + m["relay_work_cost_usd"] - sum(r["cost_usd"] for r in past), 3), "turns": res.get("num_turns"),
+        "cost_usd": round(spent + m["swarp_work_cost_usd"] - sum(r["cost_usd"] for r in past), 3), "turns": res.get("num_turns"),
         "error": error or (res.get("result", "")[:300] if res.get("is_error") else None),
         "agents": usage, **m,
         # Runs overlap, so a change seen here may come from any run that was going at the time.

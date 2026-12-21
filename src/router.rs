@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 //! Quota-aware model choice: which configured models can take a call now, best first.
 
 use crate::config::{Config, Provider};
@@ -8,13 +9,13 @@ fn provider_available(provider: Provider) -> bool {
         Provider::Fake => true,
         Provider::Claude => crate::host::on_path("claude"),
         Provider::Agy => crate::host::on_path("agy"),
+        Provider::Codex => crate::host::on_path("codex"),
     }
 }
 
 /// The lowest known remaining fraction across a pool's live windows, or `None` if unknown.
 fn headroom(ws: Option<&Vec<Window>>, now: i64) -> Option<f64> {
-    ws?
-        .iter()
+    ws?.iter()
         .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
         .filter_map(|w| w.left.filter(|l| l.is_finite()))
         .min_by(f64::total_cmp)
@@ -23,11 +24,12 @@ fn headroom(ws: Option<&Vec<Window>>, now: i64) -> Option<f64> {
 /// The share of a pool that can be spent per day before its windows reset: quota left unspent at a reset is lost,
 /// so the pool that can spare the most per day goes first. A window without a known reset counts as a week away.
 fn spare_per_day(ws: Option<&Vec<Window>>, now: i64) -> Option<f64> {
-    ws?
-        .iter()
+    ws?.iter()
         .filter(|w| !w.resets_at.is_some_and(|r| r <= now))
         .filter_map(|w| {
-            let days = w.resets_at.map_or(7.0, |r| ((r - now) as f64 / 86400.0).max(1.0 / 24.0));
+            let days = w
+                .resets_at
+                .map_or(7.0, |r| ((r - now) as f64 / 86400.0).max(1.0 / 24.0));
             w.left.filter(|l| l.is_finite()).map(|l| l / days)
         })
         .min_by(f64::total_cmp)
@@ -46,7 +48,11 @@ pub fn candidates(cfg: &Config, q: &QuotaView, host_pool: &str, now: i64) -> Vec
             let host = m.pool == host_pool;
             let left = headroom(q.get(&m.pool), now);
             let floor = if host { cfg.host_reserve } else { cfg.min_left };
-            (!left.is_some_and(|l| l < floor)).then_some((i, host, spare_per_day(q.get(&m.pool), now)))
+            (!left.is_some_and(|l| l < floor)).then_some((
+                i,
+                host,
+                spare_per_day(q.get(&m.pool), now),
+            ))
         })
         .collect();
     ok.sort_by(|(i1, h1, l1), (i2, h2, l2)| {
@@ -65,9 +71,18 @@ mod tests {
     #[test]
     fn the_pool_that_resets_soonest_goes_first_and_empty_pools_are_skipped() {
         let mut cfg: Config = toml::from_str(crate::config::DEFAULTS).unwrap();
-        let m = |id: &str| crate::config::ModelCfg { id: id.into(), provider: Provider::Fake, model: id.into(), pool: id.into() };
+        let m = |id: &str| crate::config::ModelCfg {
+            id: id.into(),
+            provider: Provider::Fake,
+            model: id.into(),
+            pool: id.into(),
+        };
         cfg.models = vec![m("week"), m("soon"), m("empty"), m("unknown"), m("claude")];
-        let w = |left: f64, days: i64| Window { name: "w".into(), left: Some(left), resets_at: Some(days * 86400) };
+        let w = |left: f64, days: i64| Window {
+            name: "w".into(),
+            left: Some(left),
+            resets_at: Some(days * 86400),
+        };
         let q = QuotaView::from([
             ("week".into(), vec![w(0.9, 7)]),
             ("soon".into(), vec![w(0.5, 1), w(0.9, 7)]),
@@ -75,7 +90,10 @@ mod tests {
             ("claude".into(), vec![w(1.0, 1)]),
         ]);
         assert_eq!(candidates(&cfg, &q, "claude", 0), [0, 1, 3, 4]);
-        let q = QuotaView::from([("week".into(), vec![w(0.9, 7)]), ("soon".into(), vec![w(0.5, 1)])]);
+        let q = QuotaView::from([
+            ("week".into(), vec![w(0.9, 7)]),
+            ("soon".into(), vec![w(0.5, 1)]),
+        ]);
         assert_eq!(candidates(&cfg, &q, "claude", 0), [1, 0, 2, 3, 4]);
     }
 }

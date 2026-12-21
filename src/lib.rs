@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 pub mod config;
 pub mod guard;
 pub mod host;

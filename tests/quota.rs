@@ -1,15 +1,18 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 mod common;
-use relay::quota;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use swarp::quota;
 
 static ENV: Mutex<()> = Mutex::new(());
 const AGY: &str = include_str!("fixtures/agy_usage.json");
 const CLAUDE: &str = include_str!("fixtures/claude_statusline.json");
 
 fn win<'a>(ws: &'a [quota::Window], name: &str) -> &'a quota::Window {
-    ws.iter().find(|w| w.name == name).unwrap_or_else(|| panic!("no window {name} in {ws:?}"))
+    ws.iter()
+        .find(|w| w.name == name)
+        .unwrap_or_else(|| panic!("no window {name} in {ws:?}"))
 }
 
 #[test]
@@ -18,7 +21,10 @@ fn agy_fixture() {
     assert_eq!(m.len(), 3);
     let g = &m["Gemini Models"];
     assert!((win(g, "5h").left.unwrap() - 0.97).abs() < 0.01);
-    assert_eq!(win(g, "5h").resets_at, relay::state::parse_rfc3339("2026-11-14T17:54:16Z"));
+    assert_eq!(
+        win(g, "5h").resets_at,
+        swarp::state::parse_rfc3339("2026-11-14T17:54:16Z")
+    );
     assert!(win(&m["Claude and GPT models"], "weekly").left.unwrap() < 0.001);
     assert_eq!(m["Gemini 4 Argon"].len(), 1);
 }
@@ -58,7 +64,11 @@ fn statusline(xdg: &std::path::Path, args: &[&str]) -> std::process::Output {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(CLAUDE.as_bytes()).unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(CLAUDE.as_bytes())
+        .unwrap();
     c.wait_with_output().unwrap()
 }
 
@@ -68,12 +78,18 @@ fn statusline_chains() {
     let o = statusline(xdg.path(), &["--chain", "cat"]);
     assert!(o.status.success());
     assert_eq!(String::from_utf8_lossy(&o.stdout), CLAUDE);
-    let cache = std::fs::read_to_string(xdg.path().join("relay/claude-usage.json")).unwrap();
+    let cache = std::fs::read_to_string(xdg.path().join("swarp/claude-usage.json")).unwrap();
     let v: serde_json::Value = serde_json::from_str(&cache).unwrap();
     assert!(v["at"].as_i64().unwrap() > 1_700_000_000);
     assert_eq!(v["rate_limits"]["five_hour"]["used_percentage"], 38);
-    let moved = quota::session_moved(&xdg.path().join("relay"), "00000000-0000-0000-0000-000000000000");
-    assert_eq!(moved.as_deref(), Some("5h 38% → 38%  7d 23% → 23%  $0.41 counted by Claude Code"));
+    let moved = quota::session_moved(
+        &xdg.path().join("swarp"),
+        "00000000-0000-0000-0000-000000000000",
+    );
+    assert_eq!(
+        moved.as_deref(),
+        Some("5h 38% → 38%  7d 23% → 23%  $0.41 counted by Claude Code")
+    );
     let o = statusline(xdg.path(), &[]);
     assert!(o.status.success());
     assert!(o.stdout.is_empty());
@@ -82,7 +98,7 @@ fn statusline_chains() {
 #[test]
 fn stale_cache_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    let now = relay::state::now();
+    let now = swarp::state::now();
     let write = |at: i64| {
         let v = serde_json::json!({"at": at, "rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": now + 100}}});
         std::fs::write(dir.path().join("claude-usage.json"), v.to_string()).unwrap();
@@ -98,7 +114,7 @@ fn stale_cache_unknown() {
 #[test]
 fn a_window_past_its_reset_reads_as_empty() {
     let dir = tempfile::tempdir().unwrap();
-    let now = relay::state::now();
+    let now = swarp::state::now();
     let v = serde_json::json!({"at": now - 60, "rate_limits": {"five_hour": {"used_percentage": 100, "resets_at": now - 10},
                                                            "seven_day": {"used_percentage": 40, "resets_at": now + 100}}});
     std::fs::write(dir.path().join("claude-usage.json"), v.to_string()).unwrap();
@@ -112,25 +128,40 @@ fn read_all_from_caches() {
     let _g = ENV.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("cache");
-    std::fs::create_dir_all(cache.join("relay")).unwrap();
+    std::fs::create_dir_all(cache.join("swarp")).unwrap();
     // Resets in the future, so the cache stays valid and the real agy is never called.
-    std::fs::write(cache.join("relay/agy-usage.json"), AGY.replace("2026-11-", "2099-11-")).unwrap();
-    let now = relay::state::now();
+    std::fs::write(
+        cache.join("swarp/agy-usage.json"),
+        AGY.replace("2026-11-", "2099-11-"),
+    )
+    .unwrap();
+    let now = swarp::state::now();
     // Resets in the future too: a window past its reset reads as empty.
     let c = serde_json::json!({"at": now, "rate_limits": serde_json::from_str::<serde_json::Value>(&CLAUDE.replace(":179", ":409")).unwrap()["rate_limits"]});
-    std::fs::write(cache.join("relay/claude-usage.json"), c.to_string()).unwrap();
+    std::fs::write(cache.join("swarp/claude-usage.json"), c.to_string()).unwrap();
     unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
-    std::fs::write(cache.join("relay/agy-models.txt"), include_str!("fixtures/agy_models.txt")).unwrap();
-    let mut cfg: relay::config::Config = toml::from_str(relay::config::DEFAULTS).unwrap();
+    std::fs::write(
+        cache.join("swarp/agy-models.txt"),
+        include_str!("fixtures/agy_models.txt"),
+    )
+    .unwrap();
+    let mut cfg: swarp::config::Config = toml::from_str(swarp::config::DEFAULTS).unwrap();
     quota::add_agy_models(&mut cfg);
-    assert_eq!(cfg.models[0].id, "gemini-4-argon", "discovered agy models come first");
+    assert_eq!(
+        cfg.models[0].id, "gemini-4-argon",
+        "discovered agy models come first"
+    );
     let q = quota::read_all(&cfg);
     assert!((win(&q["claude"], "5h").left.unwrap() - 0.62).abs() < 1e-9);
     assert!(!q["Gemini Models"].is_empty());
     let text = quota::format_view(&q);
-    assert_eq!(text.lines().count(), 4, "{text}");
+    assert_eq!(text.lines().count(), 5, "{text}");
+    assert!(text.contains("\ncodex  [unknown]\n"), "{text}");
     let line = text.lines().find(|l| l.starts_with("claude")).unwrap();
-    assert!(line.contains("5h 62% left (resets ") && line.ends_with("[vendor]"), "{line}");
+    assert!(
+        line.contains("5h 62% left (resets ") && line.ends_with("[vendor]"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -145,15 +176,31 @@ fn quota_prints_reset_times_on_the_local_clock() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = common::repo(tmp.path());
     let xdg = tmp.path().join("xdg");
-    std::fs::create_dir_all(xdg.join("relay")).unwrap();
-    std::fs::write(xdg.join("relay/config.toml"), "agy_discover = false\n").unwrap();
-    let reset = relay::state::now() + 3600;
+    std::fs::create_dir_all(xdg.join("swarp")).unwrap();
+    std::fs::write(xdg.join("swarp/config.toml"), "agy_discover = false\n").unwrap();
+    let reset = swarp::state::now() + 3600;
     let seen = serde_json::json!({"at": reset - 3600, "rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": reset}}});
-    std::fs::write(xdg.join("relay/claude-usage.json"), seen.to_string()).unwrap();
+    std::fs::write(xdg.join("swarp/claude-usage.json"), seen.to_string()).unwrap();
     // A zone given by its offset, five and a half hours ahead of UTC, needs no zone database.
-    let envs = [("XDG_CONFIG_HOME", xdg.as_os_str()), ("XDG_CACHE_HOME", xdg.as_os_str()), ("TZ", "XXX-5:30".as_ref())];
-    let o = Command::new(common::bin()).arg("quota").current_dir(&repo).envs(envs).output().unwrap();
+    let envs = [
+        ("XDG_CONFIG_HOME", xdg.as_os_str()),
+        ("XDG_CACHE_HOME", xdg.as_os_str()),
+        ("TZ", "XXX-5:30".as_ref()),
+    ];
+    let o = Command::new(common::bin())
+        .arg("quota")
+        .current_dir(&repo)
+        .envs(envs)
+        .output()
+        .unwrap();
     let local = (reset + 19_800).rem_euclid(86_400);
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains(&format!("5h 90% left (resets {:02}:{:02})", local / 3600, local % 3600 / 60)), "{out}");
+    assert!(
+        out.contains(&format!(
+            "5h 90% left (resets {:02}:{:02})",
+            local / 3600,
+            local % 3600 / 60
+        )),
+        "{out}"
+    );
 }

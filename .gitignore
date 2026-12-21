@@ -1,4 +1,3 @@
 target/
-.relay/
-.claude/.headroom*
+.swarp/
 __pycache__/

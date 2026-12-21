@@ -1,17 +1,18 @@
 [package]
-name = "agent-relay"
+name = "swarp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
+authors = ["Rayane Rousseau"]
 description = "Runs headless claude/agy coding workers in a repository, routed by subscription quota."
 
 [[bin]]
-name = "relay"
+name = "swarp"
 path = "src/main.rs"
 
 [lib]
-name = "relay"
+name = "swarp"
 path = "src/lib.rs"
 
 [dependencies]
@@ -22,7 +23,6 @@ hudsucker = { version = "0.25", features = ["http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
-http-body-util = "0.1"
 libc = "0.2"
 toml = "0.8"
 wait-timeout = "0.2"

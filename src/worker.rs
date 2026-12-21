@@ -1,4 +1,5 @@
-//! One worker call in the repository: isolated environment, guard hook, egress filter and detached launch for
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+//! One worker call in the repository: isolated environment, guard hook, egress filter for
 //! agy, usage ledger, and deletion of the worker's saved conversation.
 
 use crate::config::{Config, Provider};
@@ -36,23 +37,35 @@ pub fn call(
 ) -> Outcome {
     let m = &cfg.models[model];
     // Taken before the clock starts: waiting for a slot is not the worker's time.
-    let slot = (m.provider == Provider::Agy).then(|| agy_slot(p)).transpose();
+    let slot = (m.provider == Provider::Agy)
+        .then(|| agy_slot(p))
+        .transpose();
     let t0 = Instant::now();
-    let ran = slot
-        .map_err(|e| format!("worker setup failed: {e}"))
-        .and_then(|_slot| launch(cfg, p, model, effort, prompt, resume, timeout_s));
+    let ran = if m.provider == Provider::Codex && keep {
+        Err("codex workers keep no conversation: --keep and --resume need another model".into())
+    } else {
+        slot.map_err(|e| format!("worker setup failed: {e}"))
+            .and_then(|_slot| launch(cfg, p, model, effort, prompt, resume, timeout_s))
+    };
     let (parsed, failed) = match ran {
         Ok(out) => {
             let mut parsed = provider::parse(m.provider, &String::from_utf8_lossy(&out.stdout));
             let stderr = String::from_utf8_lossy(&out.stderr);
-            parsed.limit_hit |= parsed.error.is_some() && provider::is_limit(&stderr.to_ascii_lowercase());
+            parsed.limit_hit |=
+                parsed.error.is_some() && provider::is_limit(&stderr.to_ascii_lowercase());
             let last = stderr.lines().rev().map(str::trim).find(|l| !l.is_empty());
-            let failed = parsed.error.clone().map(|e| last.map_or(e.clone(), |l| format!("{e} ({l})")));
+            let failed = parsed
+                .error
+                .clone()
+                .map(|e| last.map_or(e.clone(), |l| format!("{e} ({l})")));
             (parsed, failed)
         }
         Err(e) => (Parsed::default(), Some(e)),
     };
-    let session = parsed.session.clone().filter(|_| m.provider == Provider::Agy);
+    let session = parsed
+        .session
+        .clone()
+        .filter(|_| m.provider == Provider::Agy);
     let kept = session.clone().filter(|_| keep && failed.is_none());
     match (&session, &kept) {
         (Some(id), Some(_)) => remember(p, id),
@@ -60,8 +73,21 @@ pub fn call(
         _ => {}
     }
     let seconds = t0.elapsed().as_secs_f64();
-    append_ledger(p, &m.id, effort, &parsed, resume.is_some(), seconds, failed.as_deref());
-    Outcome { parsed, failed, kept, seconds }
+    append_ledger(
+        p,
+        &m.id,
+        effort,
+        &parsed,
+        resume.is_some(),
+        seconds,
+        failed.as_deref(),
+    );
+    Outcome {
+        parsed,
+        failed,
+        kept,
+        seconds,
+    }
 }
 
 fn launch(
@@ -74,31 +100,48 @@ fn launch(
     timeout_s: u64,
 ) -> Result<std::process::Output, String> {
     let m = &cfg.models[model];
-    let iso = neutral_tempdir().map_err(|e| format!("worker setup failed: {e}"))?;
+    let iso = private_tempdir().map_err(|e| format!("worker setup failed: {e}"))?;
     for sub in ["config", "cache", "data", "tmp"] {
-        std::fs::create_dir_all(iso.path().join(sub)).map_err(|e| format!("worker setup failed: {e}"))?;
+        std::fs::create_dir_all(iso.path().join(sub))
+            .map_err(|e| format!("worker setup failed: {e}"))?;
     }
     let mut cmd = if m.provider == Provider::Fake {
         let mut c = Command::new("sh");
-        c.args(["-c", cfg.fake_command.as_deref().ok_or("missing fake_command")?]);
+        c.args([
+            "-c",
+            cfg.fake_command.as_deref().ok_or("missing fake_command")?,
+        ]);
         c
     } else {
-        let guard_bin = guard_bin().map_err(|e| format!("worker setup failed: {e}"))?;
+        let guard_bin = std::env::current_exe().map_err(|e| format!("worker setup failed: {e}"))?;
         if m.provider == Provider::Agy {
             setup_agy(&p.repo, &guard_bin).map_err(|e| format!("worker setup failed: {e:#}"))?;
         }
-        let argv = provider::argv(&CallSpec { model: m, effort, prompt, resume, guard_bin: &guard_bin, timeout_s });
+        let argv = provider::argv(&CallSpec {
+            model: m,
+            effort,
+            prompt,
+            resume,
+            guard_bin: &guard_bin,
+            timeout_s,
+        });
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
         c
     };
-    cmd.current_dir(&p.repo).env_clear().envs(provider::env_for(cfg, m.provider));
+    cmd.current_dir(&p.repo)
+        .env_clear()
+        .envs(provider::env_for(cfg, m.provider));
     if m.provider == Provider::Fake {
-        cmd.env("RELAY_MODEL", m.model.replace("{effort}", effort.as_str()));
+        cmd.env("SWARP_MODEL", m.model.replace("{effort}", effort.as_str()));
     }
     if m.provider == Provider::Agy {
-        let vars = proxy::env(&cfg.agy_allowed_requests, &cfg.agy_vendor_domains, iso.path())
-            .map_err(|e| format!("egress filter: {e}"))?;
+        let vars = proxy::env(
+            &cfg.agy_allowed_requests,
+            &cfg.agy_vendor_domains,
+            iso.path(),
+        )
+        .map_err(|e| format!("egress filter: {e}"))?;
         cmd.envs(vars);
     }
     cmd.env("XDG_CONFIG_HOME", iso.path().join("config"))
@@ -106,12 +149,9 @@ fn launch(
         .env("XDG_DATA_HOME", iso.path().join("data"))
         .env("TMPDIR", iso.path().join("tmp"));
     let stdin = (m.provider == Provider::Fake).then_some(prompt.as_bytes());
-    let ran = match m.provider {
-        #[cfg(unix)]
-        // Backstop only: agy's own --print-timeout normally ends it first, with its usage.
-        Provider::Agy => process::run_detached(cmd, stdin, timeout_s + 120, iso.path()),
-        _ => process::run_timeout(cmd, stdin, timeout_s),
-    };
+    // For agy a backstop only: its own --print-timeout normally ends it first, with its usage.
+    let grace = if m.provider == Provider::Agy { 120 } else { 0 };
+    let ran = process::run_timeout(cmd, stdin, timeout_s + grace);
     match ran {
         Ok(Some(out)) => Ok(out),
         Ok(None) => Err(format!("timeout after {timeout_s} s")),
@@ -136,43 +176,32 @@ fn agy_slot(p: &Paths) -> std::io::Result<std::fs::File> {
             }
         }
         if !std::mem::replace(&mut told, true) {
-            eprintln!("{AGY_SLOTS} agy workers already run in this repository: waiting for one to end");
+            eprintln!(
+                "{AGY_SLOTS} agy workers already run in this repository: waiting for one to end"
+            );
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
 }
 
-/// A stable link to this binary under a neutral name, so worker hooks never show what launched them and
-/// parallel workers share one path.
-fn guard_bin() -> std::io::Result<PathBuf> {
-    let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("wk");
-    std::fs::create_dir_all(&dir)?;
-    let link = dir.join("hook");
-    let exe = std::env::current_exe()?;
-    if std::fs::read_link(&link).ok().as_deref() != Some(exe.as_path()) {
-        // Made aside then renamed over: workers starting together would otherwise race on the link.
-        let fresh = dir.join(format!("hook.{}", std::process::id()));
-        let _ = std::fs::remove_file(&fresh);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&exe, &fresh)?;
-        #[cfg(not(unix))]
-        std::fs::copy(&exe, &fresh)?;
-        std::fs::rename(&fresh, &link)?;
-    }
-    Ok(link)
-}
-
 /// Writes agy's worker agent and guard hook under `.agents/` in `repo`, kept out of git.
 pub fn setup_agy(repo: &Path, guard_bin: &Path) -> Result<()> {
     let agents = repo.join(".agents").join("agents");
-    std::fs::create_dir_all(&agents).with_context(|| format!("cannot create {}", agents.display()))?;
+    std::fs::create_dir_all(&agents)
+        .with_context(|| format!("cannot create {}", agents.display()))?;
     std::fs::write(
         agents.join("worker.md"),
         "---\nname: worker\ndescription: Worker agent\ntools: [read_file, edit_file, write_file, run_command, finish]\n---\n",
     )?;
-    let guard = format!("{} guard --format agy", provider::shell_quote(&guard_bin.to_string_lossy()));
+    let guard = format!(
+        "{} guard --format agy",
+        provider::shell_quote(&guard_bin.to_string_lossy())
+    );
     let hooks = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": guard}]}]}});
-    std::fs::write(repo.join(".agents").join("hooks.json"), format!("{}\n", serde_json::to_string_pretty(&hooks)?))?;
+    std::fs::write(
+        repo.join(".agents").join("hooks.json"),
+        format!("{}\n", serde_json::to_string_pretty(&hooks)?),
+    )?;
     state::exclude(repo, ".agents/")
 }
 
@@ -181,13 +210,20 @@ fn sessions_file(p: &Paths) -> PathBuf {
 }
 
 fn kept_sessions(p: &Paths) -> Vec<String> {
-    std::fs::read_to_string(sessions_file(p)).unwrap_or_default().lines().map(str::to_string).collect()
+    std::fs::read_to_string(sessions_file(p))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
 
 fn write_sessions(p: &Paths, ids: &[String]) {
     let _ = std::fs::create_dir_all(&p.dir);
-    let _ = state::exclude(&p.repo, ".relay/");
-    let _ = std::fs::write(sessions_file(p), ids.iter().map(|i| format!("{i}\n")).collect::<String>());
+    let _ = state::exclude(&p.repo, ".swarp/");
+    let _ = std::fs::write(
+        sessions_file(p),
+        ids.iter().map(|i| format!("{i}\n")).collect::<String>(),
+    );
 }
 
 fn remember(p: &Paths, id: &str) {
@@ -201,17 +237,33 @@ fn remember(p: &Paths, id: &str) {
 /// Deletes a worker's saved conversation; `all` deletes every conversation kept for this repository.
 pub fn forget(cfg: &Config, p: &Paths, id: &str) {
     let kept = kept_sessions(p);
-    let targets = if id == "all" { kept.clone() } else { vec![id.to_string()] };
+    let targets = if id == "all" {
+        kept.clone()
+    } else {
+        vec![id.to_string()]
+    };
     for sid in &targets {
         delete_agy_conversation(cfg, sid);
     }
-    write_sessions(p, &kept.into_iter().filter(|s| !targets.contains(s)).collect::<Vec<_>>());
+    write_sessions(
+        p,
+        &kept
+            .into_iter()
+            .filter(|s| !targets.contains(s))
+            .collect::<Vec<_>>(),
+    );
 }
 
 pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
+        && b.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
 }
 
 fn delete_agy_conversation(cfg: &Config, id: &str) {
@@ -231,11 +283,22 @@ pub fn ledger_rows(p: &Paths) -> Vec<Value> {
         .collect()
 }
 
-fn append_ledger(p: &Paths, model: &str, effort: Effort, parsed: &Parsed, resumed: bool, seconds: f64, failed: Option<&str>) {
+fn append_ledger(
+    p: &Paths,
+    model: &str,
+    effort: Effort,
+    parsed: &Parsed,
+    resumed: bool,
+    seconds: f64,
+    failed: Option<&str>,
+) {
     // A resumed conversation reports running totals: record only what this call added.
     let rows = if resumed { ledger_rows(p) } else { Vec::new() };
     let earlier = |key: &str| -> u64 {
-        rows.iter().filter(|v| v["session"] == parsed.session.as_deref().unwrap_or("-")).filter_map(|v| v[key].as_u64()).sum()
+        rows.iter()
+            .filter(|v| v["session"] == parsed.session.as_deref().unwrap_or("-"))
+            .filter_map(|v| v[key].as_u64())
+            .sum()
     };
     let added = |key: &str, total: u64| total.saturating_sub(earlier(key));
     let entry = json!({
@@ -252,8 +315,12 @@ fn append_ledger(p: &Paths, model: &str, effort: Effort, parsed: &Parsed, resume
         "failed": failed,
     });
     let _ = std::fs::create_dir_all(&p.dir);
-    let _ = state::exclude(&p.repo, ".relay/");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p.dir.join("ledger.jsonl")) {
+    let _ = state::exclude(&p.repo, ".swarp/");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p.dir.join("ledger.jsonl"))
+    {
         let _ = writeln!(f, "{entry}");
     }
 }
@@ -272,14 +339,20 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// A private temporary directory whose name says nothing about what created it.
-pub(crate) fn neutral_tempdir() -> std::io::Result<TempDirGuard> {
+/// A private temporary directory, deleted when dropped.
+pub(crate) fn private_tempdir() -> std::io::Result<TempDirGuard> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let base = if Path::new("/tmp").is_dir() { PathBuf::from("/tmp") } else { std::env::temp_dir() };
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     loop {
         let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = base.join(format!("iso-{}-{nanos:x}-{seq}", std::process::id()));
+        let dir = base.join(format!("swarp-{}-{nanos:x}-{seq}", std::process::id()));
         match std::fs::create_dir(&dir) {
             Ok(()) => {
                 #[cfg(unix)]

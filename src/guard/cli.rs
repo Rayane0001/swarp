@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 use serde_json::{Value, json};
 use std::io::Read;
 
@@ -27,7 +28,11 @@ fn parse_claude(val: &Value) -> Result<Call, String> {
     {
         paths.push(s.to_string());
     }
-    Ok(Call { tool, command, paths })
+    Ok(Call {
+        tool,
+        command,
+        paths,
+    })
 }
 
 fn parse_agy(val: &Value) -> Result<Call, String> {
@@ -86,16 +91,25 @@ fn parse_agy(val: &Value) -> Result<Call, String> {
             }
         }
     }
-    Ok(Call { tool, command, paths })
+    Ok(Call {
+        tool,
+        command,
+        paths,
+    })
 }
 
 fn evaluate_stdin(format: Host) -> Result<Verdict, String> {
     let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw).map_err(|e| format!("stdin read error: {e}"))?;
+    std::io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("stdin read error: {e}"))?;
     let val: Value = serde_json::from_str(&raw).map_err(|e| format!("invalid JSON: {e}"))?;
     let call = match format {
         Host::Claude => parse_claude(&val)?,
         Host::Agy => parse_agy(&val)?,
+        Host::Codex => {
+            return Err("codex workers run in codex's sandbox, not under this guard".into());
+        }
     };
     Ok(decide(&call))
 }
@@ -116,7 +130,7 @@ pub fn run(format: Host) -> i32 {
         Host::Claude => json!({
             "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
         }),
-        Host::Agy => json!({"decision": "deny", "reason": reason}),
+        Host::Agy | Host::Codex => json!({"decision": "deny", "reason": reason}),
     };
     println!("{payload}");
     0

@@ -1,10 +1,11 @@
-# Embedded defaults. Override in ~/.config/relay/config.toml or <repo>/relay.toml.
+# Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+# Embedded defaults. Override in ~/.config/swarp/config.toml or <repo>/swarp.toml.
 # Scalar keys override; a `models` array replaces this one entirely. Order is the preference order.
 # agy models are discovered from `agy models` at run time and come first.
 min_left = 0.10
 host_reserve = 0.30
 worker_timeout_s = 1800
-# Each turn of a resumed conversation re-reads all of it: past this many re-read tokens, `relay work --resume` refuses.
+# Each turn of a resumed conversation re-reads all of it: past this many re-read tokens, `swarp work --resume` refuses.
 resume_max_reread = 4_000_000
 env_allow = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
 
@@ -26,7 +27,7 @@ agy_discover = true
 # agy model families never used: small models.
 agy_exclude = ["flash", "haiku"]
 
-# List prices in dollars per million tokens (input, cache read, output), by model family, for `relay usage`.
+# List prices in dollars per million tokens (input, cache read, output), by model family, for `swarp usage`.
 [claude_prices]
 fable = [8.0, 0.2, 40.0]
 opus = [4.0, 0.2, 20.0]
@@ -37,6 +38,12 @@ id = "claude-opus"
 provider = "claude"
 model = "opus"
 pool = "claude"
+
+[[models]]
+id = "codex"
+provider = "codex"
+model = "gpt-6.3-astra"
+pool = "codex"
 
 [[models]]
 id = "claude-sonnet"

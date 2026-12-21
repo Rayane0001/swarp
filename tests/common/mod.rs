@@ -1,10 +1,20 @@
 #![allow(dead_code)]
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let o = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
@@ -23,5 +33,5 @@ pub fn repo(root: &Path) -> PathBuf {
 }
 
 pub fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_relay")
+    env!("CARGO_BIN_EXE_swarp")
 }

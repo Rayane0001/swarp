@@ -1,4 +1,5 @@
-//! Repository paths (`.relay/` holds the ledger and kept sessions), git exclude, and UTC timestamp helpers.
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+//! Repository paths (`.swarp/` holds the ledger and kept sessions), git exclude, and UTC timestamp helpers.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -10,19 +11,28 @@ pub struct Paths {
     pub dir: PathBuf,
 }
 
-/// Locates the repository containing `start` and its `.relay/` directory, kept out of git.
+/// Locates the repository containing `start` and its `.swarp/` directory, kept out of git.
 pub fn paths(start: &Path) -> Result<Paths> {
-    let out = Command::new("git").arg("-C").arg(start).args(["rev-parse", "--show-toplevel"]).output();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(start)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
     let top = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
         _ => bail!("not a git repository"),
     };
-    let repo = Path::new(&top).canonicalize().with_context(|| format!("cannot canonicalize {top}"))?;
-    let dir = repo.join(".relay");
+    let repo = Path::new(&top)
+        .canonicalize()
+        .with_context(|| format!("cannot canonicalize {top}"))?;
+    let dir = repo.join(".swarp");
     if let Ok(m) = std::fs::symlink_metadata(&dir)
         && !m.is_dir()
     {
-        bail!("{} must be a directory, not a symlink or file", dir.display());
+        bail!(
+            "{} must be a directory, not a symlink or file",
+            dir.display()
+        );
     }
     Ok(Paths { repo, dir })
 }

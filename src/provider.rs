@@ -1,4 +1,5 @@
-//! Claude Code and Antigravity CLI argv builders, output parsers, and the worker environment.
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+//! Claude Code, Antigravity and Codex CLI argv builders, output parsers, and the worker environment.
 
 use crate::config::{Config, ModelCfg, Provider};
 use serde_json::{Value, json};
@@ -52,29 +53,86 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
     let model = spec.model.model.replace("{effort}", effort);
     let mut args: Vec<String> = match spec.model.provider {
         Provider::Claude => {
-            let guard = format!("{} guard --format claude", shell_quote(&spec.guard_bin.to_string_lossy()));
+            let guard = format!(
+                "{} guard --format claude",
+                shell_quote(&spec.guard_bin.to_string_lossy())
+            );
             let settings = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": guard}]}]}});
             vec![
-                "claude".into(), "-p".into(), spec.prompt.into(), "--output-format".into(), "json".into(),
-                "--model".into(), model, "--no-session-persistence".into(), "--strict-mcp-config".into(),
-                "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(), "--setting-sources".into(), String::new(),
-                "--disable-slash-commands".into(), "--settings".into(), settings.to_string(),
-                "--allowedTools".into(), "Read,Glob,Grep,Edit,Write,Bash".into(),
+                "claude".into(),
+                "-p".into(),
+                spec.prompt.into(),
+                "--output-format".into(),
+                "json".into(),
+                "--model".into(),
+                model,
+                "--no-session-persistence".into(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                r#"{"mcpServers":{}}"#.into(),
+                "--setting-sources".into(),
+                String::new(),
+                "--disable-slash-commands".into(),
+                "--settings".into(),
+                settings.to_string(),
+                "--allowedTools".into(),
+                "Read,Glob,Grep,Edit,Write,Bash".into(),
             ]
         }
         Provider::Agy => vec![
-            "agy".into(), "-p".into(), spec.prompt.into(), "--agent".into(), "worker".into(), "--model".into(), model,
-            "--output-format".into(), "json".into(), "--disable-slash-commands".into(),
+            "agy".into(),
+            "-p".into(),
+            spec.prompt.into(),
+            "--agent".into(),
+            "worker".into(),
+            "--model".into(),
+            model,
+            "--output-format".into(),
+            "json".into(),
+            "--disable-slash-commands".into(),
             // agy stops itself and still prints its usage and conversation id.
-            "--print-timeout".into(), format!("{}s", spec.timeout_s),
+            "--print-timeout".into(),
+            format!("{}s", spec.timeout_s),
         ],
-        Provider::Fake => vec!["fake".into(), "-p".into(), spec.prompt.into(), "--model".into(), model],
+        // Codex runs in its own sandbox, limited to the repository, instead of under the guard; it keeps no
+        // conversation, so a resume never reaches it (worker::call refuses keep and resume first).
+        Provider::Codex => vec![
+            "codex".into(),
+            "exec".into(),
+            "--json".into(),
+            "--ephemeral".into(),
+            "--ignore-user-config".into(),
+            "--sandbox".into(),
+            "workspace-write".into(),
+            "-c".into(),
+            "sandbox_workspace_write.network_access=true".into(),
+            "-c".into(),
+            format!("model_reasoning_effort=\"{effort}\""),
+            "--model".into(),
+            model,
+            "--".into(),
+            spec.prompt.into(),
+        ],
+        Provider::Fake => vec![
+            "fake".into(),
+            "-p".into(),
+            spec.prompt.into(),
+            "--model".into(),
+            model,
+        ],
     };
-    if !effort_in_model && spec.model.provider != Provider::Fake {
+    if !effort_in_model && !matches!(spec.model.provider, Provider::Fake | Provider::Codex) {
         args.extend(["--effort".into(), effort.into()]);
     }
-    if let Some(id) = spec.resume {
-        let flag = if spec.model.provider == Provider::Agy { "--conversation" } else { "--resume" };
+    if let Some(id) = spec
+        .resume
+        .filter(|_| spec.model.provider != Provider::Codex)
+    {
+        let flag = if spec.model.provider == Provider::Agy {
+            "--conversation"
+        } else {
+            "--resume"
+        };
         args.extend([flag.into(), id.into()]);
     }
     args
@@ -88,16 +146,26 @@ pub(crate) fn is_auth_error(lower: &str) -> bool {
 }
 
 fn usage(v: &Value, cache_key: &str) -> (u64, u64, u64) {
-    let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
+    let n = |k: &str| {
+        v.pointer(&format!("/usage/{k}"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
     (n("input_tokens"), n("output_tokens"), n(cache_key))
 }
 
 pub(crate) fn is_limit(lower: &str) -> bool {
-    ["usage limit", "rate limit", "quota", "resource_exhausted"].iter().any(|k| lower.contains(k)) || is_auth_error(lower)
+    ["usage limit", "rate limit", "quota", "resource_exhausted"]
+        .iter()
+        .any(|k| lower.contains(k))
+        || is_auth_error(lower)
 }
 
 /// Parses a worker CLI's `--output-format json` stdout into its answer, session, usage and limit status.
 pub fn parse(provider: Provider, stdout: &str) -> Parsed {
+    if provider == Provider::Codex {
+        return parse_codex(stdout);
+    }
     let val = match serde_json::from_str::<Value>(stdout) {
         Ok(v) => v,
         Err(e) => {
@@ -110,7 +178,11 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
     };
     // Claude may print an array of events: the result is the last `result` entry.
     let obj = match &val {
-        Value::Array(a) => a.iter().rev().find(|e| e["type"] == "result").unwrap_or(&Value::Null),
+        Value::Array(a) => a
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "result")
+            .unwrap_or(&Value::Null),
         v => v,
     };
     let (ok, status, text, session, cache_key) = match provider {
@@ -121,7 +193,7 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
             obj["session_id"].as_str(),
             "cache_read_input_tokens",
         ),
-        Provider::Agy | Provider::Fake => (
+        Provider::Agy | Provider::Codex | Provider::Fake => (
             obj["status"] == "SUCCESS",
             &obj["status"],
             obj["response"].as_str(),
@@ -130,7 +202,12 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
         ),
     };
     // On failure the last text is often just the worker's last sentence: the error field says why.
-    let text = obj["error"].as_str().filter(|_| !ok).or(text).unwrap_or_default().to_string();
+    let text = obj["error"]
+        .as_str()
+        .filter(|_| !ok)
+        .or(text)
+        .unwrap_or_default()
+        .to_string();
     let (input_tokens, output_tokens, cache_read_tokens) = usage(obj, cache_key);
     let limit_hit = !ok && is_limit(&text.to_ascii_lowercase()) || obj["api_error_status"] == 429;
     Parsed {
@@ -149,6 +226,45 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
     }
 }
 
+/// Parses `codex exec --json` events: the thread id, the last agent message, the usage of every turn, and why
+/// the turn failed if it did. Stream errors before a completed turn may be retries, so only the last one counts.
+fn parse_codex(stdout: &str) -> Parsed {
+    let (mut p, mut done, mut text, mut last_error) =
+        (Parsed::default(), false, String::new(), None);
+    for e in stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    {
+        let n = |k: &str| e["usage"][k].as_u64().unwrap_or(0);
+        match e["type"].as_str() {
+            Some("thread.started") => p.session = e["thread_id"].as_str().map(String::from),
+            Some("item.completed") if e["item"]["type"] == "agent_message" => {
+                text = e["item"]["text"].as_str().unwrap_or_default().into();
+            }
+            Some("turn.completed") => {
+                done = true;
+                // Codex counts cached input inside input_tokens; the ledger keeps them apart, as Claude reports them.
+                p.input_tokens += n("input_tokens").saturating_sub(n("cached_input_tokens"));
+                p.cache_read_tokens += n("cached_input_tokens");
+                p.output_tokens += n("output_tokens");
+            }
+            Some("turn.failed") => p.error = e["error"]["message"].as_str().map(String::from),
+            Some("error") => last_error = e["message"].as_str().map(String::from),
+            _ => {}
+        }
+    }
+    if p.error.is_none() && !done {
+        p.error =
+            Some(last_error.unwrap_or_else(|| "the worker ended before finishing its turn".into()));
+    }
+    p.limit_hit = p
+        .error
+        .as_deref()
+        .is_some_and(|e| is_limit(&e.to_ascii_lowercase()));
+    p.answer = p.error.is_none().then_some(text);
+    p
+}
+
 pub(crate) fn is_secret_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper.ends_with("_API_KEY")
@@ -161,7 +277,7 @@ fn is_blocked_worker_env(name: &str) -> bool {
         return true;
     }
     let upper = name.to_ascii_uppercase();
-    upper.starts_with("RELAY_")
+    upper.starts_with("SWARP_")
         || matches!(
             upper.as_str(),
             "XDG_CONFIG_HOME" | "XDG_CACHE_HOME" | "XDG_DATA_HOME" | "TMPDIR"
@@ -186,18 +302,28 @@ fn is_blocked_path_entry(dir: &Path, provider: Provider) -> bool {
             return false;
         };
         let lower = seg.to_string_lossy().to_ascii_lowercase();
-        if lower == ".relay" {
+        if lower == ".swarp" {
             return true;
         }
         match provider {
             Provider::Claude => matches!(
                 lower.as_str(),
-                ".gemini" | ".agents" | ".antigravity" | ".agy"
+                ".gemini" | ".agents" | ".antigravity" | ".agy" | ".codex"
             ),
-            Provider::Agy => matches!(lower.as_str(), ".claude" | ".anthropic"),
+            Provider::Agy => matches!(lower.as_str(), ".claude" | ".anthropic" | ".codex"),
+            Provider::Codex => matches!(
+                lower.as_str(),
+                ".claude" | ".anthropic" | ".gemini" | ".antigravity" | ".agy"
+            ),
             Provider::Fake => matches!(
                 lower.as_str(),
-                ".claude" | ".anthropic" | ".gemini" | ".agents" | ".antigravity" | ".agy"
+                ".claude"
+                    | ".anthropic"
+                    | ".gemini"
+                    | ".agents"
+                    | ".antigravity"
+                    | ".agy"
+                    | ".codex"
             ),
         }
     })

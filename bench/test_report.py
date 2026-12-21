@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 """Checks report.py on made-up rows and a temporary README: python3 bench/test_report.py"""
 import contextlib, io, sys, tempfile
 from pathlib import Path
@@ -25,12 +26,12 @@ with tempfile.TemporaryDirectory() as tmp:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         report.report(rows, readme)
-    solo, relay = report.global_table(rows).splitlines()[2:]
+    solo, swarp = report.global_table(rows).splitlines()[2:]
     assert solo == "| solo | 1.00 | 1.00 | 100% | 8.0 | 7.0 | 1 | 2 |", solo
-    assert relay == "| relay | 0.25 [0.25, 0.25] | 4.00 [4.00, 4.00] | 50% | 8.0 | 7.0 | 1 | 2 |", relay
+    assert swarp == "| swarp | 0.25 [0.25, 0.25] | 4.00 [4.00, 4.00] | 50% | 8.0 | 7.0 | 1 | 2 |", swarp
     slow = rows + [row("d", "tuned", 100, 1.0), row("d", "fork-speed", 200, 2.0)]
-    assert "| relay | 0.71 [0.25, 2.00] |" in report.global_table(slow), "cases that differ must widen the range"
-    assert out.getvalue().rstrip().endswith(relay), "the report must end with the global table"
+    assert "| swarp | 0.71 [0.25, 2.00] |" in report.global_table(slow), "cases that differ must widen the range"
+    assert out.getvalue().rstrip().endswith(swarp), "the report must end with the global table"
     assert readme.read_text() == f"intro\n{report.START}\n{report.global_table(rows)}\n{report.END}\noutro\n"
 
     readme.write_text("no markers\n")

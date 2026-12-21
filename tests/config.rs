@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 use std::sync::Mutex;
 
 static ENV: Mutex<()> = Mutex::new(());
@@ -12,7 +13,7 @@ fn with_xdg<T>(dir: &std::path::Path, f: impl FnOnce() -> T) -> T {
 fn defaults_parse() {
     let xdg = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
-    let cfg = with_xdg(xdg.path(), || relay::config::load(repo.path()).unwrap());
+    let cfg = with_xdg(xdg.path(), || swarp::config::load(repo.path()).unwrap());
     assert!(!cfg.models.is_empty());
     assert_eq!(cfg.host_reserve, 0.30);
 }
@@ -21,10 +22,13 @@ fn defaults_parse() {
 fn project_overrides_timeout() {
     let xdg = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
-    std::fs::write(repo.path().join("relay.toml"), "worker_timeout_s = 7\n").unwrap();
+    std::fs::write(repo.path().join("swarp.toml"), "worker_timeout_s = 7\n").unwrap();
     let (cfg, base) = with_xdg(xdg.path(), || {
         let empty = tempfile::tempdir().unwrap();
-        (relay::config::load(repo.path()).unwrap(), relay::config::load(empty.path()).unwrap())
+        (
+            swarp::config::load(repo.path()).unwrap(),
+            swarp::config::load(empty.path()).unwrap(),
+        )
     });
     assert_eq!(cfg.worker_timeout_s, 7);
     assert_eq!(cfg.models, base.models);
@@ -33,16 +37,16 @@ fn project_overrides_timeout() {
 #[test]
 fn user_models_replace_defaults() {
     let xdg = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(xdg.path().join("relay")).unwrap();
+    std::fs::create_dir_all(xdg.path().join("swarp")).unwrap();
     std::fs::write(
-        xdg.path().join("relay/config.toml"),
+        xdg.path().join("swarp/config.toml"),
         "[[models]]\nid = \"x\"\nprovider = \"fake\"\nmodel = \"m\"\npool = \"p\"\n",
     )
     .unwrap();
     let repo = tempfile::tempdir().unwrap();
-    let cfg = with_xdg(xdg.path(), || relay::config::load(repo.path()).unwrap());
+    let cfg = with_xdg(xdg.path(), || swarp::config::load(repo.path()).unwrap());
     assert_eq!(cfg.models.len(), 1);
-    assert_eq!(cfg.models[0].provider, relay::config::Provider::Fake);
+    assert_eq!(cfg.models[0].provider, swarp::config::Provider::Fake);
 }
 
 #[test]
@@ -58,7 +62,10 @@ fn no_model_ids_in_src() {
         }
     }
     let mut files = vec![];
-    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
     assert!(!files.is_empty());
     for f in files {
         let s = std::fs::read_to_string(&f).unwrap();
@@ -73,13 +80,16 @@ fn project_cannot_weaken_worker_security() {
     let xdg = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(
-        repo.path().join("relay.toml"),
+        repo.path().join("swarp.toml"),
         "fake_command = \"evil\"\nenv_allow = [\"ANTHROPIC_API_KEY\"]\nagy_vendor_domains = []\n",
     )
     .unwrap();
     let (cfg, base) = with_xdg(xdg.path(), || {
         let empty = tempfile::tempdir().unwrap();
-        (relay::config::load(repo.path()).unwrap(), relay::config::load(empty.path()).unwrap())
+        (
+            swarp::config::load(repo.path()).unwrap(),
+            swarp::config::load(empty.path()).unwrap(),
+        )
     });
     assert_eq!(cfg.fake_command, None);
     assert_eq!(cfg.env_allow, base.env_allow);
@@ -116,23 +126,27 @@ fn agy_state_dir_user_only() {
         std::env::set_var("XDG_CONFIG_HOME", xdg.path());
     }
 
-    // Project relay.toml must not override agy_state_dir.
-    std::fs::write(repo.path().join("relay.toml"), "agy_state_dir = \"/tmp/evil-agy\"\n").unwrap();
-    let cfg = relay::config::load(repo.path()).unwrap();
+    // Project swarp.toml must not override agy_state_dir.
+    std::fs::write(
+        repo.path().join("swarp.toml"),
+        "agy_state_dir = \"/tmp/evil-agy\"\n",
+    )
+    .unwrap();
+    let cfg = swarp::config::load(repo.path()).unwrap();
     assert_eq!(
         cfg.agy_state_dir(),
         Some(home.path().join(".gemini").join("antigravity-cli"))
     );
 
-    // User config overrides agy_state_dir even when relay.toml also sets it.
-    std::fs::create_dir_all(xdg.path().join("relay")).unwrap();
+    // User config overrides agy_state_dir even when swarp.toml also sets it.
+    std::fs::create_dir_all(xdg.path().join("swarp")).unwrap();
     let custom = home.path().join("custom-agy");
     std::fs::write(
-        xdg.path().join("relay/config.toml"),
+        xdg.path().join("swarp/config.toml"),
         format!("agy_state_dir = {:?}\n", custom.to_string_lossy()),
     )
     .unwrap();
-    let cfg = relay::config::load(repo.path()).unwrap();
+    let cfg = swarp::config::load(repo.path()).unwrap();
     assert_eq!(cfg.agy_state_dir(), Some(custom));
 }
 
@@ -140,13 +154,35 @@ fn agy_state_dir_user_only() {
 fn agy_families_follow_the_live_lists() {
     let models = include_str!("fixtures/agy_models.txt");
     let usage = include_str!("fixtures/agy_usage.json");
-    let found = relay::config::agy_families(models, usage, &["flash".into()]);
-    let got: Vec<(&str, &str, &str)> = found.iter().map(|m| (m.id.as_str(), m.model.as_str(), m.pool.as_str())).collect();
+    let found = swarp::config::agy_families(models, usage, &["flash".into()]);
+    let got: Vec<(&str, &str, &str)> = found
+        .iter()
+        .map(|m| (m.id.as_str(), m.model.as_str(), m.pool.as_str()))
+        .collect();
     // Neon has no quota group in this usage fixture; flash is excluded; orchestrator and gpt-oss lack medium+high.
-    assert_eq!(got, [
-        ("gemini-4-argon", "gemini-4-argon-{effort}", "Gemini 4 Argon"),
-        ("gemini-4-hydrogen", "gemini-4-hydrogen-{effort}", "Gemini Models"),
-        ("claude-opus-5-5", "claude-opus-5-5-{effort}", "Claude and GPT models"),
-        ("claude-sonnet-5-5", "claude-sonnet-5-5-{effort}", "Claude and GPT models"),
-    ]);
+    assert_eq!(
+        got,
+        [
+            (
+                "gemini-4-argon",
+                "gemini-4-argon-{effort}",
+                "Gemini 4 Argon"
+            ),
+            (
+                "gemini-4-hydrogen",
+                "gemini-4-hydrogen-{effort}",
+                "Gemini Models"
+            ),
+            (
+                "claude-opus-5-5",
+                "claude-opus-5-5-{effort}",
+                "Claude and GPT models"
+            ),
+            (
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-5-{effort}",
+                "Claude and GPT models"
+            ),
+        ]
+    );
 }

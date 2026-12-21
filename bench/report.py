@@ -1,10 +1,11 @@
-"""Summarizes the rows of results.jsonl: per arm, relay against each other arm, and relay against solo, the
+# Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+"""Summarizes the rows of results.jsonl: per arm, swarp against each other arm, and swarp against solo, the
 global table README.md shows between its two markers. It never imports bench.py, so reading results never starts a run."""
 import random, statistics
 
 START, END = "<!-- bench report -->", "<!-- /bench report -->"
-# The efficient mode (`fork`) is archived as git tag efficient-mode: relay has one mode, run by the `fork-speed` arm.
-MODES = {"fork-speed": "relay"}
+# `fork` was an abandoned mode that favoured quota: swarp has one mode, run by the `fork-speed` arm.
+MODES = {"fork-speed": "swarp"}
 SOLO = "tuned"
 
 
@@ -73,7 +74,7 @@ def compare(rs, ours, draws=2000):
 
 
 def global_table(rs, draws=2000):
-    """Markdown, solo then relay, on the tasks both ran with the current coordinator model (the latest row's): earlier
+    """Markdown, solo then swarp, on the tasks both ran with the current coordinator model (the latest row's): earlier
     models ran earlier versions of the skill, which no longer compare. Time and quota are ratios to solo."""
     model = lambda r: next(w for line in r["agents"] for w in line.split() if w.startswith("claude-"))
     current = model(next(r for r in reversed(rs) if r["agents"]))
@@ -95,13 +96,13 @@ def global_table(rs, draws=2000):
 def report(rs, readme):
     """Prints every summary, ending with the global table, which replaces what README.md holds between its markers."""
     print("all tasks\n" + table(rs))
-    for ours in ("relay", "fork", "fork-medium", "fork-speed"):
+    for ours in ("swarp", "fork", "fork-medium", "fork-speed"):
         if any(r["arm"] == ours for r in rs):
             print("\n" + compare(rs, ours))
     for name in sorted({r["task"] for r in rs}):
         print(f"\n{name}\n" + table([r for r in rs if r["task"] == name]))
     glob = global_table(rs)
-    print("\nrelay against solo\n" + glob)
+    print("\nswarp against solo\n" + glob)
     head, start, rest = readme.read_text().partition(START)
     _, end, tail = rest.partition(END)
     if not (start and end):
