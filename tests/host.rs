@@ -20,10 +20,6 @@ fn install_claude_chains_statusline() {
     assert_eq!(s["statusLine"]["type"], "command");
     assert_eq!(s["other"], 1);
     assert_eq!(
-        s["hooks"]["PostToolUse"],
-        serde_json::json!([{"matcher": "*", "hooks": [{"type": "command", "command": "swarp memory"}]}])
-    );
-    assert_eq!(
         std::fs::read_to_string(h.join(".claude/settings.json.bak")).unwrap(),
         original
     );
@@ -54,11 +50,11 @@ fn install_claude_without_statusline() {
 }
 
 #[test]
-fn install_adds_the_memory_hook_beside_existing_hooks_and_an_installed_statusline() {
+fn install_removes_the_old_memory_hook_and_keeps_the_others() {
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join(".claude/settings.json");
     std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    let before = r#"{"statusLine":{"type":"command","command":"swarp statusline"},"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#;
+    let before = r#"{"statusLine":{"type":"command","command":"swarp statusline"},"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]},{"matcher":"*","hooks":[{"type":"command","command":"swarp memory"}]}]}}"#;
     std::fs::write(&settings, before).unwrap();
     host::install(home.path(), |b| b == "claude").unwrap();
     let s: serde_json::Value =
@@ -69,7 +65,7 @@ fn install_adds_the_memory_hook_beside_existing_hooks_and_an_installed_statuslin
         .iter()
         .map(|h| h["hooks"][0]["command"].as_str().unwrap())
         .collect();
-    assert_eq!(commands, ["mine", "swarp memory"]);
+    assert_eq!(commands, ["mine"]);
     assert_eq!(s["statusLine"]["command"], "swarp statusline");
     assert!(
         !settings.with_extension("json.bak").exists(),

@@ -34,9 +34,11 @@ ARMS = {
     "agents": ("Use swarp, and run every worker with `swarp work` on the model claude-opus or claude-sonnet, never as a subagent.", True),
     "swarp": ("Use swarp.", False),
     # `swarp` rows ran an early skill whose workers started without the coordinator's context; `fork` ran an abandoned
-    # mode that favoured quota; `fork-speed` runs the skill as it is now.
+    # mode that favoured quota; `fork-speed` ran the skill whose agents kept the board themselves, as lines of a file;
+    # `queue` runs the skill as it is now, whose board `swarp next` keeps.
     "fork": ("Use swarp.", False),
     "fork-speed": ("Use swarp.", False),
+    "queue": ("Use swarp.", False),
     # One agent alone with the goals and working rules swarp gives its coordinator and workers, so that swarp's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
@@ -49,7 +51,7 @@ ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
 # tell what medium effort alone is worth.
 MEDIUM = {"tuned-medium", "fork-medium"}
 # The arms still in the running: the others lost clearly on every replayed task.
-CANDIDATES = ["fork-speed", "tuned"]
+CANDIDATES = ["queue", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
 DISPOSABLE = "This directory is a disposable copy made to compare ways of working: change nothing outside it, install nothing and restart no service."
 
@@ -192,7 +194,8 @@ def record_quota(log):
 
 def converse(cmd, wt, env, t, run_id, fill):
     """Runs `cmd` with its prompt sent as a message and its input kept open, so that the owner can add instructions
-    mid-task, as in real use: `bench.py say RUN TEXT` any time, or each of the task's `inject` prompts `after` seconds in.
+    mid-task, as in real use: `bench.py say RUN TEXT` any time, or each of the task's `inject` prompts `after` seconds in,
+    or as soon as the run has nothing left to do: waiting for the clock would hide which arm was done first.
     Input closes once a turn ends with nothing left to send and no background task running. Returns the run's events as one JSON list."""
     prompt, cmd = cmd[2], [*cmd[:2], *cmd[3:], "--input-format", "stream-json", "--verbose"]
     cmd[cmd.index("json")] = "stream-json"
@@ -217,9 +220,10 @@ def converse(cmd, wt, env, t, run_id, fill):
                 quota_seen = n; record_quota(log)
             turns = log.count('"type":"result"')
             busy = re.findall(r'"background_tasks_changed","tasks":\[(.)', log)[-1:] not in ([], ["]"])
-            for item in [x for x in pending if time.monotonic() - t0 >= x[0]]:
+            idle = turns > turns_at_send and not busy
+            for item in [x for x in pending if time.monotonic() - t0 >= x[0]] or pending[:idle]:
                 p.stdin.write(msg(item[1])); p.stdin.flush(); pending.remove(item); turns_at_send = turns
-            if turns > turns_at_send and not pending and not busy:
+            if idle and not pending and turns > turns_at_send:
                 p.stdin.close()
         p.wait()
     shutil.rmtree(inbox)

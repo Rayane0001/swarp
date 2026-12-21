@@ -42,7 +42,27 @@ enum Cmd {
         #[arg(long)]
         chain: Option<String>,
     },
-    /// PostToolUse hook for Claude Code: tells an agent the lines the other agents of its session changed.
+    /// Open a request: an empty board that knows what the user asked.
+    Start {
+        /// Replace an unfinished request.
+        #[arg(long)]
+        over: bool,
+    },
+    /// Add the pieces read on stdin to the board and print its longest chain of waits.
+    Plan,
+    /// Land the piece this agent holds, once its check passes, and claim its next one.
+    Next {
+        agent: String,
+        /// What the piece made that another can use; runs the piece's check.
+        #[arg(long, value_name = "NOTE")]
+        done: Option<String>,
+    },
+    /// Print the note and diff of each piece that landed since the last call, waiting for one.
+    Landed,
+    /// Let the helpers end, once every piece has landed.
+    Close,
+    /// Does nothing: a hook of earlier versions, which a session opened before the update still runs at every step.
+    #[command(hide = true)]
     Memory,
     /// Coordinator setup.
     Host {
@@ -53,7 +73,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum HostCmd {
-    /// Install the skill, the statusline tap and the shared memory of writes for Claude Code.
+    /// Install the skill for every coordinator on PATH, and the statusline tap for Claude Code.
     Install,
 }
 
@@ -134,7 +154,20 @@ fn main() -> ExitCode {
             statusline(chain.as_deref());
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Memory => memory(),
+        Cmd::Start { over } => board(|p| {
+            let request = std::env::var("CLAUDE_CODE_SESSION_ID").ok().and_then(|id| {
+                let projects = dirs::home_dir()?.join(".claude/projects");
+                swarp::transcript::request(&projects, &id)
+            });
+            swarp::board::start(p, request, over)
+        }),
+        Cmd::Plan => board(|p| swarp::board::plan(p, &std::io::read_to_string(std::io::stdin())?)),
+        Cmd::Next { agent, done } => {
+            board(|p| swarp::board::next(p, &agent, done.as_deref(), board_end()))
+        }
+        Cmd::Close => board(swarp::board::close),
+        Cmd::Memory => Ok(ExitCode::SUCCESS),
+        Cmd::Landed => board(|p| swarp::board::landed(p, board_end())),
         Cmd::Host {
             cmd: HostCmd::Install,
         } => host_install(),
@@ -312,16 +345,14 @@ fn statusline(chain: Option<&str>) {
     }
 }
 
-fn memory() -> anyhow::Result<ExitCode> {
-    let dir = swarp::quota::cache_dir()
-        .ok_or_else(|| anyhow::anyhow!("cannot determine the cache directory"))?;
-    if let Some(told) = swarp::memory::hook(
-        &dir.join("memory"),
-        &std::io::read_to_string(std::io::stdin())?,
-    )? {
-        println!("{told}");
-    }
+fn board(run: impl FnOnce(&Paths) -> anyhow::Result<String>) -> anyhow::Result<ExitCode> {
+    print!("{}", run(&swarp::state::paths(&std::env::current_dir()?)?)?);
     Ok(ExitCode::SUCCESS)
+}
+
+/// A host's shell command lasts ten minutes at most: a wait ends before it.
+fn board_end() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(540)
 }
 
 fn host_install() -> anyhow::Result<ExitCode> {

@@ -4,8 +4,8 @@ global table README.md shows between its two markers. It never imports bench.py,
 import random, statistics
 
 START, END = "<!-- bench report -->", "<!-- /bench report -->"
-# `fork` was an abandoned mode that favoured quota: swarp has one mode, run by the `fork-speed` arm.
-MODES = {"fork-speed": "swarp"}
+# `fork` was an abandoned mode that favoured quota, `fork-speed` the skill before `swarp next` kept the board.
+MODES = {"queue": "swarp"}
 SOLO = "tuned"
 
 
@@ -96,7 +96,7 @@ def global_table(rs, draws=2000):
 def report(rs, readme):
     """Prints every summary, ending with the global table, which replaces what README.md holds between its markers."""
     print("all tasks\n" + table(rs))
-    for ours in ("swarp", "fork", "fork-medium", "fork-speed"):
+    for ours in ("swarp", "fork", "fork-medium", "fork-speed", "queue"):
         if any(r["arm"] == ours for r in rs):
             print("\n" + compare(rs, ours))
     for name in sorted({r["task"] for r in rs}):

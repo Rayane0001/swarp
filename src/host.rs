@@ -1,13 +1,12 @@
 // Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
-//! Skill, statusline and write-memory hook installation (`swarp host install`).
+//! Skill and statusline installation (`swarp host install`).
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const SKILL: &str = include_str!("../skills/swarp.md");
-/// The PostToolUse hook that shares each agent's writes with the others; a hook in the skill's frontmatter would
-/// not run inside forks.
+/// A PostToolUse hook that earlier versions installed and that does nothing now.
 const MEMORY_HOOK: &str = "swarp memory";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -68,21 +67,17 @@ fn install_claude_settings(home: &Path) -> Result<Option<PathBuf>> {
     let tapped = prev_cmd
         .as_deref()
         .is_some_and(|c| c == "swarp statusline" || c.starts_with("swarp statusline "));
-    let hooks = &mut val["hooks"]["PostToolUse"];
-    if hooks.is_null() {
-        *hooks = json!([]);
+    let mut hooked = false;
+    if let Some(hooks) = val
+        .pointer_mut("/hooks/PostToolUse")
+        .and_then(Value::as_array_mut)
+    {
+        let before = hooks.len();
+        hooks.retain(|h| h.pointer("/hooks/0/command") != Some(&json!(MEMORY_HOOK)));
+        hooked = hooks.len() < before;
     }
-    let hooks = hooks
-        .as_array_mut()
-        .context("hooks.PostToolUse in the settings must be a list")?;
-    let hooked = hooks
-        .iter()
-        .any(|h| h.pointer("/hooks/0/command") == Some(&json!(MEMORY_HOOK)));
-    if tapped && hooked {
+    if tapped && !hooked {
         return Ok(None);
-    }
-    if !hooked {
-        hooks.push(json!({"matcher": "*", "hooks": [{"type": "command", "command": MEMORY_HOOK}]}));
     }
     if !tapped {
         // The backup holds the settings from before swarp: a later install never replaces it with swarp's own.
@@ -119,7 +114,7 @@ const SKILL_DIRS: [(&str, &str); 4] = [
 ];
 
 /// Installs the skill under `home` for every coordinator CLI that `found` reports, and for Claude Code also the
-/// statusline tap and the write-memory hook.
+/// statusline tap.
 pub fn install(home: &Path, found: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
     let mut written: Vec<PathBuf> = Vec::new();
     for (bin, dir) in SKILL_DIRS.into_iter().filter(|(bin, _)| found(bin)) {

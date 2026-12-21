@@ -134,6 +134,46 @@ fn session_files(projects: &Path, repo: &Path) -> Vec<PathBuf> {
     files.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The user's messages in a session, oldest first; `None` when `projects` holds no transcript of it.
+pub fn request(projects: &Path, session: &str) -> Option<String> {
+    let name = format!("{session}.jsonl");
+    let file = std::fs::read_dir(projects)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path().join(&name)))
+        .find(|p| p.exists())?;
+    let said = |r: Value| {
+        let sent = &r["attachment"];
+        let content = if r["type"] == "user" && r["isMeta"] != true {
+            &r["message"]["content"]
+        } else if sent["type"] == "queued_command" && sent["commandMode"] == "prompt" {
+            &sent["prompt"]
+        } else {
+            return None;
+        };
+        let text = match content {
+            Value::String(s) => s.clone(),
+            blocks => blocks
+                .as_array()?
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect(),
+        };
+        // A slash command keeps what the user typed after it; anything else the host itself sent.
+        if let Some((_, args)) = text.split_once("<command-args>") {
+            return Some(args.split("</command-args>").next()?.to_string());
+        }
+        let typed = sent.is_object() || r["promptSource"].as_str().is_some_and(|s| s != "system");
+        (typed && !text.starts_with('<')).then_some(text)
+    };
+    let messages: Vec<String> = BufReader::new(std::fs::File::open(file).ok()?)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| said(serde_json::from_str(&l).ok()?))
+        .filter(|m| !m.trim().is_empty())
+        .collect();
+    (!messages.is_empty()).then(|| messages.join("\n\n"))
+}
+
 /// Dollars at the list prices of `claude_prices`; a model of no listed family counts as 0.
 fn cost(cfg: &Config, a: &Agent) -> f64 {
     let Some([input, read, output]) = cfg
@@ -265,6 +305,26 @@ mod tests {
         format!(
             r#"{{"type":"assistant","effort":"high","timestamp":"2026-11-23T20:00:{second:02}.500Z","message":{{"id":"{id}","model":"{model}","usage":{usage}}}}}"#
         ) + "\n"
+    }
+
+    #[test]
+    fn a_request_is_what_the_user_typed_and_nothing_the_host_sent() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("-repo")).unwrap();
+        let lines = [
+            r#"{"type":"user","promptSource":"typed","message":{"content":"Add a page"}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"content":"Base directory for this skill"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            r#"{"type":"user","promptSource":"system","message":{"content":"<task-notification>done"}}"#,
+            r#"{"type":"user","message":{"content":"<command-name>/swarp</command-name><command-args>and test it</command-args>"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":[{"type":"text","text":"in blue"}]}}"#,
+        ];
+        std::fs::write(tmp.path().join("-repo/s1.jsonl"), lines.join("\n")).unwrap();
+        assert_eq!(
+            request(tmp.path(), "s1").unwrap(),
+            "Add a page\n\nand test it\n\nin blue"
+        );
+        assert_eq!(request(tmp.path(), "s2"), None);
     }
 
     #[test]

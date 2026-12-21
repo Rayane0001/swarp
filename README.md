@@ -15,21 +15,23 @@ pieces to the agents of your other subscriptions.
 
 ## Highlights
 
-- **Faster where it counts.** A request is cut along your code's own dependencies, and up to four agents write the
-  pieces side by side. The more independent the parts, the bigger the gain: 0.44 of solo's time on the best case.
-- **Little briefing.** On Claude Code a helper is a fork of the coordinator: it starts with the whole conversation and its
-  prompt cache. Elsewhere, and under a Fable coordinator, helpers are subagents that take their context from the board.
-- **Reviewed like your own code.** The coordinator reads every diff, merges what two pieces wrote twice, and runs the
-  full checks once at the end.
-- **Crosses providers.** `swarp work` gives a piece to a headless Claude Code, Codex or Antigravity agent, routed by
-  the quota each subscription has left (Codex reports none, so it comes after the pools that do).
+- **Helpers start before the plan.** They learn your repository while the coordinator decides where to cut.
+- **A queue, not a conversation.** `swarp next` hands each agent the piece that heads the longest chain of work left, keeps
+  its files from everyone else, runs its check and lands it only when that passes. Agents spend no tokens on keeping a board.
+- **Written at once, even when dependent.** A piece is written against the interface its plan fixes, while the piece it
+  builds on is still being written, and lands after it.
+- **Little briefing.** Helpers receive your messages word for word from the transcript, so no agent writes them again.
+- **Reviewed like your own code.** `swarp landed` gives the coordinator the exact diff of each piece as it lands, then
+  whatever else changed. It judges, sends back, and commits.
+- **Crosses providers.** `swarp work` runs a headless Claude Code, Codex or Antigravity agent, routed by the quota each
+  subscription has left (Codex reports none, so it comes after the pools that do).
 
 ## How it works
 
-1. The coordinator plans your request as a queue of pieces on a shared board in your repository's git directory.
-2. Each agent claims the next ready piece, writes it, and proves it with its own check.
-3. On Claude Code, a hook tells each agent after every step which lines the others just changed.
-4. The coordinator reviews each finished piece, then runs the full checks before it reports.
+1. The coordinator opens a board and starts its helpers, which read your request and the repository's instructions.
+2. It writes the plan: the decisions that cross pieces, then the pieces, each with its files, its waits and its check.
+3. Each helper writes its piece, lands it and gets the next. Whole suites and builds are pieces too, so they run at once.
+4. The coordinator reads every diff as it lands, plans fixes as new pieces, commits and reports.
 
 ## Works with
 
@@ -78,7 +80,7 @@ Needs Rust 1.89 or later and at least one signed-in coordinator: Claude Code, Co
 ```sh
 git clone https://github.com/Rayane0001/swarp && cd swarp
 cargo install --path . --locked
-swarp host install   # the skill for each coordinator on PATH; for Claude Code also a statusline tap and the write memory
+swarp host install   # the skill for each coordinator on PATH; for Claude Code also a statusline tap
 ```
 
 Then ask your coding agent for your change and add "use swarp". Name another provider's model ("give the tests to
@@ -88,12 +90,16 @@ automatically.
 ## Commands
 
 ```sh
+swarp start             # what the skill runs: open a request,
+swarp plan < PLAN       #   cut it into pieces,
+swarp next AGENT        #   land the piece an agent holds (--done NOTE) and hand it the next,
+swarp landed            #   read what landed,
+swarp close             #   let the helpers end
 swarp work [--host claude|agy|codex] [--model ID] [--effort medium|high] [--keep] [--resume SESSION] [--timeout S] PROMPT
 swarp forget <SESSION|all>
 swarp usage [SESSION]   # a total, then worker spend and the last Claude Code sessions here; with a session, each agent
 swarp quota             # what every subscription has left
 swarp statusline        # statusline tap (installed): records quota and usage, advises /clear after 2 compactions
-swarp memory            # Claude Code PostToolUse hook (installed): tells an agent the lines the other agents changed
 swarp doctor            # run after any agy or claude update
 ```
 

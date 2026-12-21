@@ -1,0 +1,167 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+mod common;
+
+use std::time::Instant;
+use swarp::board;
+use swarp::state::{Paths, paths};
+
+const PLAN: &str = "Dates are ISO.
+PIECE small
+files: small.txt
+lines: 10
+check: true
+A small one.
+PIECE core
+files: core.txt shared
+lines: 50
+check: grep two core.txt | tail -5
+fn core() -> u8
+PIECE ui
+files: ui.txt
+waits: core
+lines: 40
+check: test -f core.txt
+The page.
+PIECE shared
+files: shared/a.txt
+lines: 20
+check: true
+PIECE suite
+waits: core ui small shared
+lines: 0
+check: echo run >> suite.log
+";
+
+/// A repository with an open request.
+fn open(root: &std::path::Path) -> Paths {
+    let p = paths(&common::repo(root)).unwrap();
+    std::fs::write(p.repo.join("mine.txt"), "the user's own\n").unwrap();
+    board::start(&p, Some("Add the page, word for word".into()), false).unwrap();
+    p
+}
+
+fn next(p: &Paths, agent: &str, done: Option<&str>) -> String {
+    board::next(p, agent, done, Instant::now()).unwrap()
+}
+
+#[test]
+fn agents_come_before_the_plan_and_learn_the_request_word_for_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let told = next(&p, "h1", None);
+    assert!(told.contains("Add the page, word for word") && told.contains("You are h1"));
+    assert!(told.contains("The plan is being written"));
+    board::plan(&p, PLAN).unwrap();
+    assert!(!next(&p, "h1", None).contains("word for word"), "told once");
+    let late = next(&p, "h2", None);
+    assert!(late.contains("word for word") && late.contains("Your piece"));
+}
+
+#[test]
+fn pieces_go_by_the_heaviest_chain_and_never_share_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let said = board::plan(&p, PLAN).unwrap();
+    assert_eq!(
+        said,
+        "5 pieces, 120 lines, longest chain 90: core > ui > suite\n"
+    );
+    let core = next(&p, "h1", None);
+    assert!(core.contains("Your piece: core") && core.contains("Dates are ISO."));
+    // `shared/a.txt` is inside a folder that `core` holds.
+    assert!(next(&p, "h2", None).contains("Your piece: small"));
+    let ui = next(&p, "h3", None);
+    assert!(ui.contains("Your piece: ui") && ui.contains("fn core() -> u8"));
+    assert!(ui.contains("which h1 is writing now") && ui.contains("SWARP_SLOT=3"));
+    assert!(next(&p, "h4", None).contains("Nothing to write yet"));
+    // Written against `core`, `ui` cannot land before it.
+    let early = board::next(&p, "h3", Some("page"), Instant::now()).unwrap_err();
+    assert!(early.to_string().contains("has not landed yet"));
+    let failed = board::next(&p, "h1", Some("core()"), Instant::now()).unwrap_err();
+    assert!(failed.to_string().contains("still yours"));
+    std::fs::write(p.repo.join("core.txt"), "two\n").unwrap();
+    assert!(next(&p, "h1", Some("core() in core.txt")).contains("Your piece: shared"));
+    assert!(next(&p, "h1", Some("a")).contains("Nothing to write yet"));
+}
+
+#[test]
+fn the_coordinator_reads_each_landed_diff_once_and_the_strays_at_the_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    board::plan(
+        &p,
+        "PIECE a\nfiles: README new.txt\ncheck: true\nPIECE b\nfiles: README\nwaits: a\ncheck: true\n",
+    )
+    .unwrap();
+    next(&p, "h1", None);
+    std::fs::write(p.repo.join("README"), "a was here\n").unwrap();
+    std::fs::write(p.repo.join("new.txt"), "new\n").unwrap();
+    std::fs::write(p.repo.join("stray.txt"), "?\n").unwrap();
+    assert!(next(&p, "h1", Some("a's note")).contains("It builds on a, landed\na's note"));
+    std::fs::write(p.repo.join("README"), "then b\n").unwrap();
+    let read = board::landed(&p, Instant::now()).unwrap();
+    assert!(read.contains("a's note") && read.contains("+a was here") && read.contains("+new"));
+    assert!(!read.contains("then b"), "b still holds the file: {read}");
+    assert!(read.contains("1 of 2 pieces landed; h1 b"));
+    assert!(board::close(&p).unwrap_err().to_string().contains("h1 b"));
+    let soon = Instant::now() + std::time::Duration::from_secs(20);
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| board::next(&p, "h1", Some("b's note"), soon).unwrap());
+        while board::close(&p).is_err() {}
+        assert!(h1.join().unwrap().contains("end now"));
+    });
+    let read = board::landed(&p, Instant::now()).unwrap();
+    assert!(read.contains("-a was here\n+then b") && !read.contains("a's note"));
+    let rest = read.split("# Changed outside").nth(1).unwrap();
+    assert!(rest.contains("stray.txt") && !rest.contains("then b") && !rest.contains("mine.txt"));
+    assert!(read.ends_with("2 of 2 pieces landed\n"), "{read}");
+    assert!(!board::landed(&p, Instant::now()).unwrap().contains("stray"));
+    assert_eq!(
+        common::git(&p.repo, &["diff", "--cached", "--name-only"]),
+        "",
+        "the user's index is untouched"
+    );
+}
+
+#[test]
+fn a_piece_without_files_waits_until_what_it_runs_has_landed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let plan = "PIECE a\nfiles: a\ncheck: true\nPIECE run\nwaits: a\ncheck: true\n";
+    board::plan(&p, plan).unwrap();
+    next(&p, "h1", None);
+    assert!(next(&p, "h2", None).contains("Nothing to write yet"));
+    assert!(next(&p, "h1", Some("a")).contains("Your piece: run"));
+}
+
+#[test]
+fn a_plan_that_cannot_run_is_refused_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let refused = |plan: &str| board::plan(&p, plan).unwrap_err().to_string();
+    assert!(refused("PIECE a\nfiles: a\n").contains("a has no check"));
+    assert!(refused("PIECE a\nwaits: ghost\ncheck: true\n").contains("a waits on ghost"));
+    let cycle = "PIECE a\nwaits: b\ncheck: true\nPIECE b\nwaits: a\ncheck: true\n";
+    assert!(refused(cycle).contains("a cycle"));
+    assert!(refused("only rules\n").contains("no PIECE"));
+    let kept = board::landed(&p, Instant::now()).unwrap_err().to_string();
+    assert!(kept.contains("no plan"));
+}
+
+#[test]
+fn a_piece_planned_again_returns_to_the_queue_and_an_open_request_is_not_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    board::plan(&p, "PIECE a\nfiles: a\ncheck: true\nold\n").unwrap();
+    next(&p, "h1", None);
+    let again = board::start(&p, None, false).unwrap_err().to_string();
+    assert!(again.contains("unfinished request") && again.contains("--over"));
+    board::plan(&p, "PIECE a\nfiles: a\ncheck: true\nnew\n").unwrap();
+    assert!(board::next(&p, "h1", Some("late"), Instant::now()).is_err());
+    assert!(next(&p, "h2", None).contains("new"));
+    next(&p, "h2", Some("done"));
+    let over = board::plan(&p, "PIECE a\nfiles: a\ncheck: true\n").unwrap_err();
+    assert!(over.to_string().contains("has landed"));
+    let start = board::start(&p, None, false).unwrap();
+    assert!(start.contains("no transcript found"));
+}

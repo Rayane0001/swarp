@@ -1,0 +1,452 @@
+// Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
+//! The queue of pieces a request is cut into (`.swarp/board.json`): which piece each agent writes next, whose files
+//! nobody else touches meanwhile, the check that lands it and the diff its coordinator reads.
+
+use crate::state::{Paths, now};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+const HELPER: &str = include_str!("../skills/helper.md");
+/// Lines shown of a failed check.
+const TAIL: usize = 40;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Board {
+    /// The user's messages, word for word; empty when the host keeps no transcript swarp can read.
+    request: String,
+    rules: String,
+    pieces: Vec<Piece>,
+    /// In the order they came: an agent's place is its slot.
+    agents: Vec<String>,
+    /// The coordinator has judged everything: helpers end.
+    closed: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Piece {
+    name: String,
+    files: Vec<String>,
+    waits: Vec<String>,
+    lines: u32,
+    check: String,
+    text: String,
+    holder: Option<String>,
+    claimed: i64,
+    /// What the other pieces can use of it, once it has landed.
+    note: Option<String>,
+    seconds: i64,
+    /// What it changed in `files`, until the coordinator reads it.
+    diff: Option<String>,
+}
+
+impl Piece {
+    fn held(&self) -> bool {
+        self.holder.is_some() && self.note.is_none()
+    }
+
+    fn held_by(&self, agent: &str) -> bool {
+        self.held() && self.holder.as_deref() == Some(agent)
+    }
+
+    fn shares_a_file(&self, other: &Piece) -> bool {
+        self.files.iter().any(|a| {
+            let clash = |b: &String| Path::new(a).starts_with(b) || Path::new(b).starts_with(a);
+            other.files.iter().any(clash)
+        })
+    }
+}
+
+impl Board {
+    fn get(&self, name: &str) -> Option<&Piece> {
+        self.pieces.iter().find(|p| p.name == name)
+    }
+
+    fn landed(&self, p: &Piece) -> bool {
+        p.waits
+            .iter()
+            .all(|w| self.get(w).is_some_and(|w| w.note.is_some()))
+    }
+
+    /// The heaviest chain of planned lines that `p` heads, itself included.
+    fn chain<'a>(&'a self, p: &'a Piece) -> (u32, Vec<&'a str>) {
+        let after = self.pieces.iter().filter(|q| q.waits.contains(&p.name));
+        let (lines, mut names) = after.map(|q| self.chain(q)).max().unwrap_or_default();
+        names.insert(0, &p.name);
+        (lines + p.lines, names)
+    }
+
+    /// The piece to write next: one whose waits have landed, else one to write against interfaces still being written,
+    /// and among those the one that heads the heaviest chain. A piece without files uses what it waits on: it needs it landed.
+    fn next(&self) -> Option<usize> {
+        let ready = |p: &Piece| {
+            p.holder.is_none()
+                && !self.pieces.iter().any(|q| q.held() && q.shares_a_file(p))
+                && (self.landed(p)
+                    || !p.files.is_empty()
+                        && p.waits
+                            .iter()
+                            .all(|w| self.get(w).is_some_and(|w| w.holder.is_some())))
+        };
+        (0..self.pieces.len())
+            .rev()
+            .filter(|&i| ready(&self.pieces[i]))
+            .max_by_key(|&i| (self.landed(&self.pieces[i]), self.chain(&self.pieces[i]).0))
+    }
+
+    fn all_landed(&self) -> bool {
+        !self.pieces.is_empty() && self.pieces.iter().all(|p| p.note.is_some())
+    }
+
+    /// Adds the pieces of `plan`, or puts back in the queue those it names again, then says how parallel the whole is.
+    fn plan(&mut self, plan: &str) -> Result<String> {
+        let (rules, pieces) = parse(plan)?;
+        self.rules += &rules;
+        self.closed = false;
+        for new in pieces {
+            match self.pieces.iter_mut().find(|p| p.name == new.name) {
+                Some(old) if old.note.is_some() => {
+                    bail!("{} has landed: name the new piece otherwise", new.name)
+                }
+                Some(old) => *old = new,
+                None => self.pieces.push(new),
+            }
+        }
+        // Whatever can be put after all it waits on is no cycle.
+        let mut placed: Vec<&str> = Vec::new();
+        while let Some(p) = self.pieces.iter().find(|p| {
+            !placed.contains(&p.name.as_str())
+                && p.waits.iter().all(|w| placed.contains(&w.as_str()))
+        }) {
+            placed.push(&p.name);
+        }
+        if let Some(p) = self
+            .pieces
+            .iter()
+            .find(|p| !placed.contains(&p.name.as_str()))
+        {
+            bail!(
+                "{} waits on {}: an unknown piece or a cycle",
+                p.name,
+                p.waits.join(" ")
+            );
+        }
+        let total: u32 = self.pieces.iter().map(|p| p.lines).sum();
+        let (longest, names) = self
+            .pieces
+            .iter()
+            .map(|p| self.chain(p))
+            .max()
+            .context("the plan has no PIECE")?;
+        Ok(format!(
+            "{} pieces, {total} lines, longest chain {longest}: {}\n",
+            self.pieces.len(),
+            names.join(" > ")
+        ))
+    }
+
+    /// What an agent needs to write piece `i`, beside the request and the rules it was given when it came.
+    fn brief(&self, i: usize, slot: usize) -> String {
+        let p = &self.pieces[i];
+        let mut out = format!(
+            "\n# Your piece: {}\nfiles: {}\ncheck: {} (SWARP_SLOT={slot})\n{}",
+            p.name,
+            p.files.join(" "),
+            p.check,
+            p.text
+        );
+        for w in p.waits.iter().filter_map(|w| self.get(w)) {
+            let _ = match (&w.note, &w.holder) {
+                (Some(note), _) => writeln!(out, "\n## It builds on {}, landed\n{note}", w.name),
+                (_, holder) => writeln!(
+                    out,
+                    "\n## It builds on {}, which {} is writing now: write against what its plan says\n{}",
+                    w.name,
+                    holder.as_deref().unwrap_or("nobody"),
+                    w.text
+                ),
+            };
+        }
+        out
+    }
+
+    fn status(&self) -> String {
+        let done = self.pieces.iter().filter(|p| p.note.is_some()).count();
+        let mut out = format!("{done} of {} pieces landed", self.pieces.len());
+        for p in self.pieces.iter().filter(|p| p.note.is_none()) {
+            let _ = match &p.holder {
+                Some(h) => write!(out, "; {h} {} {} s", p.name, now() - p.claimed),
+                None => write!(out, "; {} waits", p.name),
+            };
+        }
+        out + "\n"
+    }
+}
+
+/// `plan` is rules, then pieces: a `PIECE name` line, its `files:`, `waits:`, `lines:` and `check:` lines, its text.
+fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
+    let (mut rules, mut pieces) = (String::new(), Vec::<Piece>::new());
+    for line in plan.lines() {
+        if let Some(name) = line.strip_prefix("PIECE ") {
+            pieces.push(Piece {
+                name: name.trim().into(),
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(p) = pieces.last_mut() else {
+            rules += &format!("{line}\n");
+            continue;
+        };
+        let words = |v: &str| v.split_whitespace().map(String::from).collect();
+        match line.split_once(':') {
+            Some(("files", v)) => p.files = words(v),
+            Some(("waits", v)) => p.waits = words(v),
+            Some(("lines", v)) => {
+                p.lines = v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{}: lines must be a number", p.name))?
+            }
+            Some(("check", v)) => p.check = v.trim().into(),
+            _ => p.text += &format!("{line}\n"),
+        }
+    }
+    if let Some(p) = pieces.iter().find(|p| p.check.is_empty()) {
+        bail!("{} has no check", p.name);
+    }
+    Ok((rules, pieces))
+}
+
+/// Runs `f` on the board, alone, and keeps what it changed unless it fails.
+fn with<T>(p: &Paths, f: impl FnOnce(&mut Board) -> Result<T>) -> Result<T> {
+    let path = p.dir.join("board.json");
+    ensure!(path.exists(), "no request is open here: run `swarp start`");
+    let lock = std::fs::File::create(p.dir.join("board.lock"))?;
+    lock.lock()?;
+    let mut board = serde_json::from_str(&std::fs::read_to_string(&path)?)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let out = f(&mut board)?;
+    std::fs::write(&path, serde_json::to_string(&board)?)?;
+    Ok(out)
+}
+
+/// Asks `f` once a second until it answers or `end` has come.
+fn poll<T>(
+    p: &Paths,
+    end: Instant,
+    mut f: impl FnMut(&mut Board) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    loop {
+        let found = with(p, &mut f)?;
+        if found.is_some() || Instant::now() >= end {
+            return Ok(found);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Runs git on an index of the board's own, which holds the files as last shown to the coordinator: the user's index is
+/// never touched.
+fn git(p: &Paths, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&p.repo)
+        .args(args)
+        .env("GIT_INDEX_FILE", p.dir.join("board.index"))
+        .output()
+        .context("cannot run git")?;
+    ensure!(
+        out.status.success(),
+        "git {}: {}",
+        args[0],
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What changed since this last showed it: in `files`, folders included, or anywhere git does not ignore.
+fn unread(p: &Paths, files: Option<&[String]>) -> Result<String> {
+    let before = git(p, &["write-tree"])?;
+    match files {
+        None => {
+            git(p, &["add", "-A"])?;
+        }
+        Some(files) => {
+            for f in files {
+                let added = git(p, &["add", "-Af", "--", f]);
+                // A planned file that was never made is no error.
+                if p.repo.join(f).exists() {
+                    added?;
+                }
+            }
+        }
+    }
+    let after = git(p, &["write-tree"])?;
+    git(p, &["diff", "--no-ext-diff", before.trim(), after.trim()])
+}
+
+/// Opens a request: an empty board that knows what the user asked. An unfinished one is replaced only when `over`.
+pub fn start(p: &Paths, request: Option<String>, over: bool) -> Result<String> {
+    std::fs::create_dir_all(&p.dir)?;
+    crate::state::exclude(&p.repo, ".swarp/")?;
+    let board = p.dir.join("board.json");
+    if !board.exists() {
+        std::fs::write(&board, "{}")?;
+    }
+    with(p, |b| {
+        ensure!(
+            over || b.pieces.is_empty() || b.all_landed(),
+            "an unfinished request is on the board ({}); `swarp start --over` replaces it",
+            b.status().trim()
+        );
+        let said = match &request {
+            Some(_) => "The board is open; helpers get the user's messages from it.\n",
+            None => {
+                "The board is open; no transcript found: put the request, word for word, in the plan's rules.\n"
+            }
+        };
+        *b = Board {
+            request: request.unwrap_or_default(),
+            ..Default::default()
+        };
+        let index = p.dir.join("board.index");
+        let _ = std::fs::remove_file(&index);
+        // The user's index spares git from reading every file again.
+        let own = Command::new("git")
+            .arg("-C")
+            .arg(&p.repo)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .output()?;
+        let _ = std::fs::copy(String::from_utf8(own.stdout)?.trim(), &index);
+        unread(p, None)?;
+        Ok(said.into())
+    })
+}
+
+pub fn plan(p: &Paths, plan: &str) -> Result<String> {
+    with(p, |b| b.plan(plan))
+}
+
+/// Lets the helpers end, once every piece has landed.
+pub fn close(p: &Paths) -> Result<String> {
+    with(p, |b| {
+        ensure!(
+            b.all_landed(),
+            "not everything landed: {}",
+            b.status().trim()
+        );
+        b.closed = true;
+        Ok(String::new())
+    })
+}
+
+/// Lands the piece `agent` holds when `done` says what it made, then claims its next one, waiting for it until `end`.
+pub fn next(p: &Paths, agent: &str, done: Option<&str>, end: Instant) -> Result<String> {
+    let (mut out, slot, planned) = with(p, |b| {
+        let come = b.agents.iter().position(|a| a == agent);
+        let mut out = String::new();
+        if come.is_none() {
+            b.agents.push(agent.into());
+            out = format!(
+                "{}\n# The user's messages\n{}\n",
+                HELPER.replace("NAME", agent),
+                b.request
+            );
+        }
+        let slot = come.unwrap_or(b.agents.len() - 1) + 1;
+        Ok((out, slot, !b.pieces.is_empty()))
+    })?;
+    if !out.is_empty() && !planned {
+        out += &format!(
+            "The plan is being written. Read the repository's instructions and its map now, in one message, then run `swarp next {agent}`.\n"
+        );
+        return Ok(out);
+    }
+    if let Some(note) = done {
+        land(p, agent, note, slot, end)?;
+    }
+    let found = poll(p, end, |b| {
+        let mine = b.pieces.iter().position(|q| q.held_by(agent));
+        let Some(i) = mine.or_else(|| b.next()) else {
+            // More pieces may come while the coordinator plans and judges, but not for ever.
+            return Ok((b.closed || b.all_landed() && Instant::now() >= end).then(|| {
+                "Every piece has landed: end now, with one line on what is left undone, if anything.\n".into()
+            }));
+        };
+        if mine.is_none() {
+            b.pieces[i].holder = Some(agent.into());
+            b.pieces[i].claimed = now();
+        }
+        Ok(Some(format!("# Rules\n{}{}", b.rules, b.brief(i, slot))))
+    })?;
+    out += &found
+        .unwrap_or_else(|| format!("Nothing to write yet: run `swarp next {agent}` again.\n"));
+    Ok(out)
+}
+
+fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result<()> {
+    let mine = |b: &Board| {
+        let held = b.pieces.iter().position(|q| q.held_by(agent));
+        held.with_context(|| format!("{agent} holds no piece: run `swarp next {agent}`"))
+    };
+    // Its check needs what it was written against.
+    let check = poll(p, end, |b| {
+        let q = &b.pieces[mine(b)?];
+        Ok(b.landed(q).then(|| q.check.clone()))
+    })?
+    .context("a piece this one waits on has not landed yet: run the same command again")?;
+    // A check that ends in `| tail` still fails with what it pipes.
+    let out = Command::new("bash")
+        .args(["-o", "pipefail", "-c", &format!("exec 2>&1\n{check}")])
+        .current_dir(&p.repo)
+        .env("SWARP_SLOT", slot.to_string())
+        .output()?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        bail!(
+            "the check failed ({}), the piece is still yours:\n{}",
+            out.status,
+            lines[lines.len().saturating_sub(TAIL)..].join("\n")
+        );
+    }
+    with(p, |b| {
+        let i = mine(b)?;
+        b.pieces[i].diff = Some(unread(p, Some(&b.pieces[i].files))?);
+        b.pieces[i].seconds = now() - b.pieces[i].claimed;
+        b.pieces[i].note = Some(note.into());
+        Ok(())
+    })
+}
+
+/// The pieces that landed since the last call, each with its note and diff, waiting for one until `end`; once all have,
+/// also whatever else changed since the request began.
+pub fn landed(p: &Paths, end: Instant) -> Result<String> {
+    let news = poll(p, end, |b| {
+        ensure!(!b.pieces.is_empty(), "the board has no plan");
+        let mut out = String::new();
+        for q in &mut b.pieces {
+            if let (Some(diff), Some(by), Some(note)) = (q.diff.take(), &q.holder, &q.note) {
+                out += &format!("# {} by {by}, {} s\n{note}\n{diff}\n", q.name, q.seconds);
+            }
+        }
+        if b.all_landed() {
+            let rest = unread(p, None)?;
+            if !rest.is_empty() {
+                out += &format!("# Changed outside the pieces that landed\n{rest}\n");
+            }
+        } else if out.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(out + &b.status()))
+    })?;
+    match news {
+        Some(news) => Ok(news),
+        None => with(p, |b| Ok(b.status())),
+    }
+}
