@@ -39,7 +39,7 @@ sonnet = [2.0, 0.1, 10.0]
 claude-sonnet-5-5 = "54 s, 49 lines; its pool is small and shared with claude-opus-5-5"
 claude-opus-5-5 = "175 s, 54 lines; its pool is small and shared with claude-sonnet-5-5"
 gemini-helium = "102 s, 90 lines"
-gemini-4-hydrogen = "126 s, 95 lines"
+gemini-4-hydrogen = "126 s, 95 lines; on a second task its piece took 400 s and had to be cut by half"
 gemini-4-neon = "329 s, 77 lines"
 gemini-4-carbon = "nothing written when stopped after 427 s"
 
