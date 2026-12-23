@@ -140,7 +140,10 @@ fn main() -> ExitCode {
                 swarp::quota::format_view(&swarp::quota::read_all(&cfg))
             );
             for m in &cfg.models {
-                println!("model {}  [{}]", m.id, m.pool);
+                if swarp::router::provider_available(m.provider) {
+                    let note = cfg.model_notes.get(&m.id).map_or("", String::as_str);
+                    println!("model {}  [{}]  {note}", m.id, m.pool);
+                }
             }
             ExitCode::SUCCESS
         }),
@@ -236,7 +239,7 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
             // A worker started on a nearly empty pool dies mid-task and wastes everything it spent.
             anyhow::ensure!(
                 open.contains(&i),
-                "{id} is nearly out of quota (swarp quota shows the reset)"
+                "{id} is nearly out of quota or its CLI is not installed and signed in (see swarp quota)"
             );
             vec![i]
         }

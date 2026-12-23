@@ -1,6 +1,6 @@
 ---
 name: swarp
-description: Use only when the user asks to use swarp - one coding request cut into pieces that several agents write at once, with coding agents of other subscriptions when asked. Never use it otherwise.
+description: Use only when the user asks to use swarp - one coding request cut into pieces that several agents write at once, on the models and subscriptions that suit each piece. Never use it otherwise.
 ---
 Goal: deliver the user's whole request in the least time, with the best code quality, which means the fewest lines that stay correct and readable, and then for the least quota. Time comes before quota; quality is never traded for either.
 
@@ -8,13 +8,14 @@ You are the coordinator: you decide, cut, judge and commit. Helpers write. Your 
 
 If one agent would write the request in under about 150 lines, or its parts cannot be written at the same time, no helper pays for itself: do it alone and ignore the rest.
 
-1. **Open.** `swarp start`, in your first message, with your first reads: among them, which checks and builds the request and the repository demand before it is done.
-2. **Helpers, before the plan.** In your second message start four, in the background, named h1 to h4, each with this prompt alone: "Run `swarp next h1` in the shell with a timeout of 600000 ms, and do what it prints until it says to end." They receive the user's messages word for word and their working rules from it, and learn the repository while you plan. On Claude Code use the Agent tool, `subagent_type: fork`; when you are Fable, `general-purpose` with `model: opus` and `effort: high` instead, since Fable never runs a helper. On another host use its own subagents, all alike. In the same message start every one of those builds and suites once in the background, the slowest first, on the untouched tree, while nothing else needs the machine: its last run then redoes only what changed.
+1. **Open.** `swarp start` and `swarp quota`, in your first message, with your first reads: among them, which checks and builds the request and the repository demand before it is done.
+2. **Helpers, before the plan.** In your second message start four, on the models you choose as below, in the background, named h1 to h4, each with this prompt alone: "Run `swarp next h1` in the shell with a timeout of 600000 ms, and do what it prints until it says to end." They receive the user's messages word for word and their working rules from it, and learn the repository while you plan. In the same message start every one of those builds and suites once in the background, the slowest first, on the untouched tree, while nothing else needs the machine: its last run then redoes only what changed.
 3. **Plan, in waves.** Helpers stand idle until each has a piece: read only what tells you where to cut, and pipe a first wave to `swarp plan` at once, one piece per helper that waits on nothing, its header alone where the request already says the rest. Then decide the remainder and add it in later calls while those are written, each plan alone in its command so that nothing else can make you write it twice. Settle only what crosses pieces; a helper designs the inside of its piece as well as you would. Rules come before the pieces that need them: every decision that crosses pieces, once, with the exact signatures, formats and wording they share. Then the pieces:
    ```
    PIECE name
    files: every path it may touch, new ones included, separated by spaces
    waits: the pieces its check needs landed
+   for: the only helpers that may write it, separated by spaces; leave the line out when any may
    lines: planned lines
    check: one shell command that proves it alone; only a failure shows its last lines
    What it does, what it builds on, and what neither the request nor the repository says.
@@ -27,6 +28,16 @@ If one agent would write the request in under about 150 lines, or its parts cann
 4. **Judge.** `swarp landed`, with a timeout of 600000 ms, waits for pieces to land and prints their notes and diffs. Read each line as its author, against the request and the repository: wrong, missing, written twice, needless. Fix it yourself when it takes a few lines in a file nobody holds; otherwise pipe a new piece to `swarp plan`, as you do for what a note asks elsewhere and for what the user adds meanwhile. A piece planned again under its name returns to the queue, which also frees the piece of a helper that died; start another helper in its place. Repeat until every piece has landed.
 5. **Finish.** `swarp close` lets the helpers end. Run again only the checks that your last fixes touch, look at what changed in no piece, commit in the units the request or the repository asks for, and report in a few lines: what now works, what you decided, what was not verified. Stop every background command first.
 
-`swarp quota` shows what every pool has left. Helpers spend your host's short window as many times faster as they are many: start none that it cannot carry to its end.
+**Which models.** What the user says of models, providers or who does what is an order: follow it, with `for:` where it names a piece. Whatever they leave open you decide, without asking, piece by piece. `swarp quota` lists the usable models, what is known of each and what every pool has left; `swarp usage` shows how each did in this repository. Weigh together:
+- **Difficulty**, and what a mistake would cost: design, shared interfaces, subtle state, concurrency, security and what the user sees need the strongest models; clear, well-specified code, tests, documents, suites and builds do not.
+- **Place in the plan**: a piece on the longest chain goes to the fastest model that surely gets it right; one that nothing waits on can go to a slower or cheaper one.
+- **Quota**: what each pool has left against what its pieces will take, how soon it resets, since what is left then is lost, and what the user needs of it afterwards. Helpers spend a pool as many times faster as they are many: never one that would run dry before the request ends.
+- **Fit**: the language and the kind of work, the size of what must be read, and the tools, network, accounts and files the piece needs and the model's sandbox allows.
+- **Record**: what it landed here at first try. After a piece you had to send back, the next of that kind goes to another.
+- **Overhead**: a helper already running knows the repository, a new one must learn it. One without a piece to its measure is not worth starting.
 
-`swarp work --model ID [--host claude|agy|codex] [--effort medium|high] [--timeout S] PROMPT` runs a headless worker on a model that `swarp quota` lists; `--host` is your own host, whose pool is spent last. Use it when the user asks for another provider's agents, when your host has no subagents, or when your own windows are short, at most two at once and never on a pool close to empty. It takes the same prompt as a helper; run it in the background with `--timeout` above what the whole request should take. A non-zero exit means it failed.
+Quality decides first, then time, then quota: a piece written twice costs more than any model saves. Never use a small model. Before the plan, start the mix that the request calls for; once you know the pieces, keep the hard ones `for:` those able to write them, and start another model when a piece calls for one you lack. Set the effort by the same measure. Say in your report which models wrote what, and why.
+
+**How to start them.** Your host's own subagents start fastest. On Claude Code use the Agent tool: `subagent_type: fork` for a copy of you, or `general-purpose` with the `model` and `effort` you chose; when you are Fable, always the latter and never `fable`. On another host, use its own subagents. Every other model runs as a headless worker, in the background, with the same prompt:
+`swarp work --model ID [--host claude|agy|codex] [--effort medium|high] [--timeout S] PROMPT`
+`--host` is your own host. Set `--timeout` above what the whole request should take. At most two agy workers run at once in a repository. A non-zero exit means the worker failed: plan its piece again.

@@ -23,8 +23,9 @@ pieces to the agents of your other subscriptions.
 - **Little briefing.** Helpers receive your messages word for word from the transcript, so no agent writes them again.
 - **Reviewed like your own code.** `swarp landed` gives the coordinator the exact diff of each piece as it lands, then
   whatever else changed. It judges, sends back, and commits.
-- **Crosses providers.** `swarp work` runs a headless Claude Code, Codex or Antigravity agent, routed by the quota each
-  subscription has left (Codex reports none, so it comes after the pools that do).
+- **The right model for each piece.** Unless you name one, the coordinator chooses among every subscription you are signed
+  in to, by difficulty, place in the plan, quota left, fit and record. Your code then goes to the providers it picks: say
+  "only Claude", or name the ones you want, to limit it.
 
 ## How it works
 
@@ -37,7 +38,7 @@ pieces to the agents of your other subscriptions.
 
 | | coordinator | helpers | headless worker (`swarp work`) |
 |---|---|---|---|
-| Claude Code | yes | forks, or Opus subagents under Fable | yes |
+| Claude Code | yes | forks, or Opus and Sonnet subagents | yes |
 | Codex | yes | its own subagents | yes, in Codex's workspace sandbox |
 | Antigravity (`agy`) | yes | its own subagents, or `swarp work` workers | yes, behind the egress filter |
 | OpenCode | yes | its own subagents | no |

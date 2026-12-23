@@ -14,8 +14,8 @@ with a `handoff` file, or a `commit` to replay with its `plan` and `sections`.
   bench.py report         averages per arm, overall and per task, and swarp against each other arm with 95% ranges,
                           ending with swarp's modes against solo, which it writes into README.md (report.py)
 
-Every arm is a Fable coordinator under the owner's own Claude Code settings (Opus until app-a-round21); only the last
-line of the brief, access to the Agent tool and the effort differ. Fable never runs a helper: the skill starts them on Opus.
+Every arm starts from the same model (`MODEL`) under the owner's own Claude Code settings; only the last line of the
+brief, access to the Agent tool and the effort differ. The skill chooses its helpers' models.
 """
 import json, os, random, re, shutil, statistics, subprocess, sys, time, tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +27,7 @@ WORK = Path.home() / ".cache/swarp-bench"
 # shortcut: two runs at once fit this machine's memory with their cargo builds; raise on a larger machine.
 JOBS = 2
 TIMEOUT_S = 3600
-MODEL = "fable"  # the coder of every arm; the judge and the reviewers stay on Opus
+MODEL = "opus"  # the coordinator and solo; Fable until 2026-12-23, when it began to need paid credits
 ARMS = {
     "solo": ("Do all the work yourself.", True),
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),

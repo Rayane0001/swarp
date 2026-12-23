@@ -33,6 +33,16 @@ fable = [8.0, 0.2, 40.0]
 opus = [4.0, 0.2, 20.0]
 sonnet = [2.0, 0.1, 10.0]
 
+# One line per model id that `swarp quota` shows the coordinator beside it, to choose by. Measured on 2026-12-23, one run
+# each of one 50-line Python task, correct unless said: a hint, not a ranking.
+[model_notes]
+claude-sonnet-5-5 = "54 s, 49 lines; its pool is small and shared with claude-opus-5-5"
+claude-opus-5-5 = "175 s, 54 lines; its pool is small and shared with claude-sonnet-5-5"
+gemini-helium = "102 s, 90 lines"
+gemini-4-hydrogen = "126 s, 95 lines"
+gemini-4-neon = "329 s, 77 lines"
+gemini-4-carbon = "nothing written when stopped after 427 s"
+
 [[models]]
 id = "claude-opus"
 provider = "claude"

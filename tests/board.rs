@@ -181,3 +181,14 @@ fn landing_a_piece_writes_nothing_in_the_git_directory() {
     assert!(read.contains("+made in a sandbox"));
     assert_eq!(common::git(&repo, &["count-objects"]), before);
 }
+
+#[test]
+fn a_piece_kept_for_an_agent_goes_to_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let plan = "PIECE hard\nfiles: a\nfor: strong other\nlines: 90\ncheck: true\nPIECE easy\nfiles: b\nlines: 5\ncheck: true\n";
+    board::plan(&p, plan).unwrap();
+    assert!(next(&p, "light", None).contains("Your piece: easy"));
+    assert!(next(&p, "light", Some("b")).contains("Nothing to write yet"));
+    assert!(next(&p, "strong", None).contains("Your piece: hard"));
+}

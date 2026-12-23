@@ -32,6 +32,8 @@ struct Piece {
     name: String,
     files: Vec<String>,
     waits: Vec<String>,
+    /// The only agents that may write it; anyone when empty.
+    agents: Vec<String>,
     lines: u32,
     check: String,
     text: String,
@@ -80,11 +82,12 @@ impl Board {
         (lines + p.lines, names)
     }
 
-    /// The piece to write next: one whose waits have landed, else one to write against interfaces still being written,
+    /// The piece `agent` writes next: one whose waits have landed, else one to write against interfaces still being written,
     /// and among those the one that heads the heaviest chain. A piece without files uses what it waits on: it needs it landed.
-    fn next(&self) -> Option<usize> {
+    fn next(&self, agent: &str) -> Option<usize> {
         let ready = |p: &Piece| {
             p.holder.is_none()
+                && (p.agents.is_empty() || p.agents.iter().any(|a| a == agent))
                 && !self.pieces.iter().any(|q| q.held() && q.shares_a_file(p))
                 && (self.landed(p)
                     || !p.files.is_empty()
@@ -187,7 +190,7 @@ impl Board {
     }
 }
 
-/// `plan` is rules, then pieces: a `PIECE name` line, its `files:`, `waits:`, `lines:` and `check:` lines, its text.
+/// `plan` is rules, then pieces: a `PIECE name` line, its `files:`, `waits:`, `for:`, `lines:` and `check:` lines, its text.
 fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
     let (mut rules, mut pieces) = (String::new(), Vec::<Piece>::new());
     for line in plan.lines() {
@@ -206,6 +209,7 @@ fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
         match line.split_once(':') {
             Some(("files", v)) => p.files = words(v),
             Some(("waits", v)) => p.waits = words(v),
+            Some(("for", v)) => p.agents = words(v),
             Some(("lines", v)) => {
                 p.lines = v
                     .trim()
@@ -379,7 +383,7 @@ pub fn next(p: &Paths, agent: &str, done: Option<&str>, end: Instant) -> Result<
     }
     let found = poll(p, end, |b| {
         let mine = b.pieces.iter().position(|q| q.held_by(agent));
-        let Some(i) = mine.or_else(|| b.next()) else {
+        let Some(i) = mine.or_else(|| b.next(agent)) else {
             // More pieces may come while the coordinator plans and judges, but not for ever.
             return Ok((b.closed || b.all_landed() && Instant::now() >= end).then(|| {
                 "Every piece has landed: end now, with one line on what is left undone, if anything.\n".into()

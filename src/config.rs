@@ -45,6 +45,9 @@ pub struct Config {
     pub agy_exclude: Vec<String>,
     /// Dollars per million tokens (input, cache read, output) per Claude model family: prices `swarp usage` applies.
     pub claude_prices: std::collections::BTreeMap<String, [f64; 3]>,
+    /// What `swarp quota` says of a model beside its id, for the coordinator that chooses.
+    #[serde(default)]
+    pub model_notes: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub fake_command: Option<String>,
     #[serde(default)]

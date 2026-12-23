@@ -4,12 +4,16 @@
 use crate::config::{Config, Provider};
 use crate::quota::{QuotaView, Window};
 
-fn provider_available(provider: Provider) -> bool {
+/// Its CLI is installed and, for Codex, whose quota nobody can read, signed in.
+pub fn provider_available(provider: Provider) -> bool {
     match provider {
         Provider::Fake => true,
         Provider::Claude => crate::host::on_path("claude"),
         Provider::Agy => crate::host::on_path("agy"),
-        Provider::Codex => crate::host::on_path("codex"),
+        Provider::Codex => std::process::Command::new("codex")
+            .args(["login", "status"])
+            .output()
+            .is_ok_and(|o| o.status.success()),
     }
 }
 
