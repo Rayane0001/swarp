@@ -250,14 +250,15 @@ fn poll<T>(
     }
 }
 
-/// Runs git on an index of the board's own, which holds the files as last shown to the coordinator: the user's index is
-/// never touched.
+/// Runs git on an index and objects of the board's own, which hold the files as last shown to the coordinator: the
+/// user's index is never touched, and Codex's sandbox, where `.git` is read-only, can land a piece.
 fn git(p: &Paths, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(&p.repo)
         .args(args)
         .env("GIT_INDEX_FILE", p.dir.join("board.index"))
+        .env("GIT_OBJECT_DIRECTORY", p.dir.join("objects"))
         .output()
         .context("cannot run git")?;
     ensure!(
@@ -314,15 +315,21 @@ pub fn start(p: &Paths, request: Option<String>, over: bool) -> Result<String> {
             request: request.unwrap_or_default(),
             ..Default::default()
         };
-        let index = p.dir.join("board.index");
-        let _ = std::fs::remove_file(&index);
-        // The user's index spares git from reading every file again.
         let own = Command::new("git")
             .arg("-C")
             .arg(&p.repo)
-            .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
+            .args(["rev-parse", "--path-format=absolute"])
+            .args(["--git-path", "index", "--git-path", "objects"])
             .output()?;
-        let _ = std::fs::copy(String::from_utf8(own.stdout)?.trim(), &index);
+        let own = String::from_utf8(own.stdout)?;
+        let (own_index, own_objects) = own.trim().split_once('\n').context("git shows no paths")?;
+        let (index, objects) = (p.dir.join("board.index"), p.dir.join("objects"));
+        let _ = std::fs::remove_dir_all(&objects);
+        std::fs::create_dir_all(objects.join("info"))?;
+        std::fs::write(objects.join("info/alternates"), format!("{own_objects}\n"))?;
+        let _ = std::fs::remove_file(&index);
+        // The user's index spares git from reading every file again.
+        let _ = std::fs::copy(own_index, &index);
         unread(p, None)?;
         Ok(said.into())
     })

@@ -165,3 +165,19 @@ fn a_piece_planned_again_returns_to_the_queue_and_an_open_request_is_not_lost() 
     let start = board::start(&p, None, false).unwrap();
     assert!(start.contains("no transcript found"));
 }
+
+#[test]
+fn landing_a_piece_writes_nothing_in_the_git_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = common::repo(tmp.path());
+    let before = common::git(&repo, &["count-objects"]);
+    let p = paths(&repo).unwrap();
+    board::start(&p, None, false).unwrap();
+    board::plan(&p, "PIECE a\nfiles: a\ncheck: true\n").unwrap();
+    next(&p, "h1", None);
+    std::fs::write(p.repo.join("a"), "made in a sandbox\n").unwrap();
+    next(&p, "h1", Some("a"));
+    let read = board::landed(&p, Instant::now()).unwrap();
+    assert!(read.contains("+made in a sandbox"));
+    assert_eq!(common::git(&repo, &["count-objects"]), before);
+}
