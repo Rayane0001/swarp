@@ -98,14 +98,49 @@ fn agy_argv_puts_effort_in_the_model_slug_when_it_can() {
 
 #[test]
 fn codex_argv_sandboxes_the_worker_and_ends_with_the_prompt() {
-    let a = argv(&cfg(), "codex", Effort::Medium, Some("r"));
+    let mut c = cfg();
+    let a = argv(&c, "codex", Effort::Medium, Some("r"));
     assert_eq!(&a[..3], &["codex", "exec", "--json"]);
     assert_eq!(after(&a, "--sandbox"), "workspace-write");
-    assert_eq!(after(&a, "--model"), "gpt-6.3-astra");
+    assert!(
+        !a.contains(&"--model".into()),
+        "empty model omits --model: {a:?}"
+    );
     assert!(a.contains(&"model_reasoning_effort=\"medium\"".into()));
     assert!(a.contains(&"--ephemeral".into()) && a.contains(&"--ignore-user-config".into()));
     assert_eq!(&a[a.len() - 2..], &["--", "P"]);
     assert!(!a.contains(&"--effort".into()) && !a.contains(&"r".into()));
+
+    c.models.push(swarp::config::ModelCfg {
+        id: "codex-custom".into(),
+        provider: Provider::Codex,
+        model: "custom-model".into(),
+        pool: "codex".into(),
+    });
+    let b = argv(&c, "codex-custom", Effort::High, None);
+    assert_eq!(after(&b, "--model"), "custom-model");
+}
+
+#[test]
+fn claude_and_codex_report_resolved_model() {
+    let claude_json = r#"{"type":"result","is_error":false,"session_id":"s1","result":"ok","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0},"modelUsage":{"claude-haiku-5-5":{"costUSD":0.001,"inputTokens":100,"outputTokens":20},"claude-opus-5-6":{"costUSD":0.42,"inputTokens":5000,"outputTokens":800}}}"#;
+    let p = provider::parse(Provider::Claude, claude_json);
+    assert_eq!(p.resolved_model.as_deref(), Some("claude-opus-5-6"));
+
+    let claude_events = r#"[{"type":"assistant","message":{"model":"claude-sonnet-5-6"}},{"type":"result","is_error":false,"session_id":"s2","result":"ok","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0},"modelUsage":{}}]"#;
+    let p = provider::parse(Provider::Claude, claude_events);
+    assert_eq!(p.resolved_model.as_deref(), Some("claude-sonnet-5-6"));
+
+    let codex_events = concat!(
+        r#"{"type":"thread.started","thread_id":"t1","model":"gpt-next"}"#,
+        "\n",
+        r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#,
+        "\n",
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}"#,
+        "\n"
+    );
+    let p = provider::parse(Provider::Codex, codex_events);
+    assert_eq!(p.resolved_model.as_deref(), Some("gpt-next"));
 }
 
 #[test]

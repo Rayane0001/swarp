@@ -135,16 +135,12 @@ fn main() -> ExitCode {
         }),
         Cmd::Quota => repo().map(|(_, mut cfg)| {
             swarp::quota::add_agy_models(&mut cfg);
+            let dir = swarp::quota::cache_dir();
             print!(
-                "{}",
-                swarp::quota::format_view(&swarp::quota::read_all(&cfg))
+                "{}{}",
+                swarp::quota::format_view(&swarp::quota::read_all(&cfg)),
+                swarp::quota::format_models(&cfg, dir.as_deref(), dirs::home_dir().as_deref()),
             );
-            for m in &cfg.models {
-                if swarp::router::provider_available(m.provider) {
-                    let note = cfg.model_notes.get(&m.id).map_or("", String::as_str);
-                    println!("model {}  [{}]  {note}", m.id, m.pool);
-                }
-            }
             ExitCode::SUCCESS
         }),
         Cmd::Doctor => repo().map(|(_, cfg)| {
@@ -272,9 +268,18 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
             _ => "session deleted".into(),
         };
         let pr = &o.parsed;
+        let label = o
+            .parsed
+            .resolved_model
+            .as_deref()
+            .filter(|r| *r != cfg.models[i].id)
+            .map_or_else(
+                || cfg.models[i].id.clone(),
+                |r| format!("{} ({r})", cfg.models[i].id),
+            );
         println!(
-            "\n[{} · {session} · {} in · {} out · {} cache · {:.0} s]",
-            cfg.models[i].id, pr.input_tokens, pr.output_tokens, pr.cache_read_tokens, o.seconds
+            "\n[{label} · {session} · {} in · {} out · {} cache · {:.0} s]",
+            pr.input_tokens, pr.output_tokens, pr.cache_read_tokens, o.seconds
         );
         return Ok(match o.failed {
             Some(reason) => {
@@ -299,9 +304,11 @@ fn host_pool<'a>(cfg: &'a Config, provider: Provider, fallback: &'a str) -> &'a 
 fn usage(p: &Paths) -> [String; 2] {
     let mut per: BTreeMap<String, [u64; 6]> = BTreeMap::new();
     for r in swarp::worker::ledger_rows(p) {
-        let e = per
-            .entry(r["model_id"].as_str().unwrap_or("?").to_string())
-            .or_default();
+        let key = r["resolved_model"]
+            .as_str()
+            .or_else(|| r["model_id"].as_str())
+            .unwrap_or("?");
+        let e = per.entry(key.to_string()).or_default();
         let n = |k: &str| r[k].as_u64().unwrap_or(0);
         let add = [
             1,

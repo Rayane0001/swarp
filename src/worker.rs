@@ -73,6 +73,15 @@ pub fn call(
         _ => {}
     }
     let seconds = t0.elapsed().as_secs_f64();
+    if m.provider != Provider::Fake
+        && let Some(dir) = crate::quota::cache_dir()
+    {
+        if let Some(resolved) = parsed.resolved_model.as_deref() {
+            crate::quota::record_resolved_model(&dir, m.provider, &m.model, resolved);
+        }
+        let key = parsed.resolved_model.as_deref().unwrap_or(&m.id);
+        crate::quota::record_run(&dir, key, failed.is_none(), seconds);
+    }
     append_ledger(
         p,
         &m.id,
@@ -304,6 +313,7 @@ fn append_ledger(
     let entry = json!({
         "ts": state::rfc3339(state::now()),
         "model_id": model,
+        "resolved_model": parsed.resolved_model,
         "effort": effort.as_str(),
         "session": parsed.session,
         "input_tokens": added("input_tokens", parsed.input_tokens),

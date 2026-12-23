@@ -16,6 +16,15 @@ fn defaults_parse() {
     let cfg = with_xdg(xdg.path(), || swarp::config::load(repo.path()).unwrap());
     assert!(!cfg.models.is_empty());
     assert_eq!(cfg.host_reserve, 0.30);
+    assert!(
+        cfg.model_notes.is_empty(),
+        "defaults must not hardcode static model_notes"
+    );
+    let codex = cfg.models.iter().find(|m| m.id == "codex").unwrap();
+    assert!(
+        codex.model.is_empty(),
+        "default codex entry must track Codex's own default instead of pinning a model"
+    );
 }
 
 #[test]
@@ -50,27 +59,63 @@ fn user_models_replace_defaults() {
 }
 
 #[test]
-fn no_model_ids_in_src() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+fn no_hardcoded_models_in_src_defaults_or_skills() {
+    fn walk(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
             if p.is_dir() {
-                walk(&p, out)
-            } else if p.extension().is_some_and(|x| x == "rs") {
+                walk(&p, ext, out)
+            } else if p.extension().is_some_and(|x| x == ext) {
                 out.push(p)
             }
         }
     }
-    let mut files = vec![];
-    walk(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut files,
-    );
-    assert!(!files.is_empty());
-    for f in files {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut rs_files = vec![];
+    walk(&root.join("src"), "rs", &mut rs_files);
+    assert!(!rs_files.is_empty());
+    for f in rs_files {
         let s = std::fs::read_to_string(&f).unwrap();
-        for bad in ["\"gemini-", "\"opus", "\"sonnet"] {
+        for bad in [
+            "\"gemini-",
+            "\"opus",
+            "\"sonnet",
+            "\"fable",
+            "\"gpt-",
+            "helium",
+            "hydrogen",
+        ] {
             assert!(!s.contains(bad), "{} contains {bad}", f.display());
+        }
+    }
+
+    let defaults = std::fs::read_to_string(root.join("defaults/config.toml"))
+        .unwrap()
+        .to_ascii_lowercase();
+    for bad in [
+        "gemini-", "gpt-", "helium", "hydrogen", "neon", "carbon", "argon", "astra", "-5-5",
+        "-5-6", "5.5", "5.6", "6.3",
+    ] {
+        assert!(
+            !defaults.contains(bad),
+            "defaults/config.toml contains hardcoded model/version {bad}"
+        );
+    }
+
+    let mut skills = vec![];
+    walk(&root.join("skills"), "md", &mut skills);
+    assert!(!skills.is_empty());
+    for f in skills {
+        let s = std::fs::read_to_string(&f).unwrap().to_ascii_lowercase();
+        for bad in [
+            "fable", "opus", "sonnet", "haiku", "gemini-", "gpt-", "helium", "hydrogen", "neon",
+            "carbon", "astra", "5.5", "5.6", "6.3",
+        ] {
+            assert!(
+                !s.contains(bad),
+                "{} contains hardcoded model/version {bad}",
+                f.display()
+            );
         }
     }
 }

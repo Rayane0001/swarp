@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Rayane Rousseau. SPDX-License-Identifier: MIT
 //! Quota readers (agy `/usage`, Claude statusline cache) and formatting.
 
-use crate::config::{Config, Provider};
+use crate::config::{Config, ModelCfg, Provider};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,9 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AGY_TTL_S: i64 = 300;
-const MODELS_TTL_S: i64 = 24 * 3600;
+const MODELS_TTL_S: i64 = 3600;
 const CLAUDE_TTL_S: i64 = 6 * 3600;
+const MAX_RECORD_RUNS: usize = 20;
 /// Context size past which the statusline advises `/clear`: every request re-reads the whole context, and past this
 /// size most of it is history of earlier tasks.
 const CLEAR_AFTER_COMPACTIONS: usize = 2;
@@ -199,21 +200,26 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Caches `rate_limits` and `at` from Claude statusline stdin, and per session its first and latest limits and its
-/// cost; ignores all errors.
+/// Caches `rate_limits` and `at` from Claude statusline stdin, any concrete model version Claude reported, and per
+/// session its first and latest limits and its cost; ignores all errors.
 pub fn record_claude_statusline(raw: &[u8]) {
     let Ok(val) = serde_json::from_slice::<Value>(raw) else {
         return;
     };
+    let Some(dir) = cache_dir() else {
+        return;
+    };
+    if let Some(id) = val.pointer("/model/id").and_then(Value::as_str)
+        && let Some(alias) = claude_alias_from_id(id)
+    {
+        record_resolved_model(&dir, Provider::Claude, alias, id);
+    }
     let Some(rate_limits) = val.get("rate_limits") else {
         return;
     };
     if rate_limits.is_null() {
         return;
     }
-    let Some(dir) = cache_dir() else {
-        return;
-    };
     let cached = std::fs::read_to_string(dir.join("claude-usage.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -295,25 +301,40 @@ fn run_agy(cfg: &Config, args: &[&str]) -> Option<String> {
         .and_then(|o| String::from_utf8(o).ok())
 }
 
-/// `agy <args>` output cached in `dir/<file>` for `ttl` seconds while `ok` accepts it; a failed refresh falls back
-/// to the stale cache.
+/// Modification time of executable `bin` found on `PATH` (following symlinks).
+fn bin_mtime(bin: &str) -> Option<i64> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(bin);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            return meta.modified().ok().map(system_time_to_unix);
+        }
+    }
+    None
+}
+
+/// `agy <args>` output cached in `dir/<file>` for `ttl` seconds while `ok` accepts it and the cache is at least as
+/// new as `min_mtime`; a failed refresh falls back to the stale cache.
 fn agy_cached(
     cfg: &Config,
     dir: Option<&Path>,
     args: &[&str],
     file: &str,
     ttl: i64,
+    min_mtime: Option<i64>,
     ok: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let path = dir.map(|d| d.join(file));
     let cached = path.as_ref().and_then(|p| {
-        let age = crate::state::now().saturating_sub(system_time_to_unix(
-            std::fs::metadata(p).ok()?.modified().ok()?,
-        ));
-        Some((age, std::fs::read_to_string(p).ok()?))
+        let mtime = system_time_to_unix(std::fs::metadata(p).ok()?.modified().ok()?);
+        let age = crate::state::now().saturating_sub(mtime);
+        Some((mtime, age, std::fs::read_to_string(p).ok()?))
     });
-    if let Some((age, raw)) = &cached
+    if let Some((mtime, age, raw)) = &cached
         && *age < ttl
+        && !min_mtime.is_some_and(|min| *mtime < min)
         && ok(raw)
     {
         return Some(raw.clone());
@@ -325,7 +346,7 @@ fn agy_cached(
             }
             Some(raw)
         }
-        _ => cached.map(|(_, raw)| raw),
+        _ => cached.map(|(_, _, raw)| raw),
     }
 }
 
@@ -345,6 +366,7 @@ fn agy_usage(cfg: &Config, dir: Option<&Path>, now: i64) -> Option<String> {
         &["-p", "/usage", "--output-format", "json"],
         "agy-usage.json",
         AGY_TTL_S,
+        None,
         ok,
     )
 }
@@ -365,6 +387,7 @@ pub fn add_agy_models(cfg: &mut Config) {
         &["models"],
         "agy-models.txt",
         MODELS_TTL_S,
+        bin_mtime("agy"),
         |raw| raw.contains('\t'),
     );
     let (Some(list), Some(usage)) = (list, agy_usage(cfg, dir.as_deref(), crate::state::now()))
@@ -376,7 +399,8 @@ pub fn add_agy_models(cfg: &mut Config) {
     cfg.models.splice(0..0, found);
 }
 
-/// One uncached `agy /usage` through the egress filter: checks auth, the allowlist and the output format.
+/// One uncached `agy /usage` and `agy models` through the egress filter: checks auth, the allowlist and the output
+/// format, refreshes the local catalog cache, and reports every usable model with its resolved version.
 /// Returns a report and whether everything passed.
 pub fn doctor(cfg: &Config) -> (String, bool) {
     let version = |bin: &str| {
@@ -397,22 +421,262 @@ pub fn doctor(cfg: &Config) -> (String, bool) {
             .unwrap_or_default()
     };
     let before = read_log().len();
-    let pools = read_agy(cfg, None, crate::state::now()).len();
+    let dir = cache_dir();
+    let usage_raw = agy_usage(cfg, None, crate::state::now());
+    let pools = usage_raw
+        .as_deref()
+        .map_or(0, |raw| parse_agy_usage(raw).len());
+    let models_raw = run_agy(cfg, &["models"]).filter(|raw| raw.contains('\t'));
+    if let (Some(d), Some(raw)) = (&dir, &models_raw) {
+        let _ = write_atomic(&d.join("agy-models.txt"), raw.as_bytes());
+    }
+    let mut live_cfg = cfg.clone();
+    let families = match (&models_raw, &usage_raw) {
+        (Some(list), Some(usage)) if cfg.agy_discover => {
+            let found = crate::config::agy_families(list, usage, &cfg.agy_exclude);
+            let n = found.len();
+            live_cfg
+                .models
+                .retain(|m| !found.iter().any(|f| f.id == m.id));
+            live_cfg.models.splice(0..0, found);
+            n
+        }
+        _ => 0,
+    };
     let after = read_log();
     let denied = String::from_utf8_lossy(after.get(before..).unwrap_or_default())
         .trim()
         .to_string();
-    let ok = pools > 0;
+    let ok = pools > 0 && (!cfg.agy_discover || families > 0);
     let mut report = format!(
-        "claude {}\nagy {}\nagy usage: {pools} pools\n",
+        "claude {}\nagy {}\nagy usage: {pools} pools\nagy models: {families} families\n{}",
         version("claude"),
-        version("agy")
+        version("agy"),
+        format_models(&live_cfg, dir.as_deref(), dirs::home_dir().as_deref()),
     );
     if !denied.is_empty() {
         report +=
             &format!("blocked requests (add to agy_allowed_requests if usage fails):\n{denied}\n");
     }
     (report, ok)
+}
+
+fn provider_tag(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "claude",
+        Provider::Agy => "agy",
+        Provider::Codex => "codex",
+        Provider::Fake => "fake",
+    }
+}
+
+fn provider_key(p: Provider, alias: &str) -> String {
+    format!("{}:{alias}", provider_tag(p))
+}
+
+/// Extracts a family alias from a versioned Claude model ID (e.g. `claude-foo-5-6` → `foo`).
+pub fn claude_alias_from_id(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("claude-")?;
+    let (family, tail) = rest.split_once('-')?;
+    let has_version = tail
+        .split('-')
+        .any(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()));
+    (has_version && !family.is_empty() && family.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(family)
+}
+
+/// Records the concrete model version observed for `(provider, alias)` in `dir/resolved-models.json`.
+pub fn record_resolved_model(dir: &Path, provider: Provider, alias: &str, resolved: &str) {
+    if resolved.is_empty() || resolved.starts_with('<') {
+        return;
+    }
+    let path = dir.join("resolved-models.json");
+    let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let key = provider_key(provider, alias);
+    if map.get(&key).map(String::as_str) == Some(resolved) {
+        return;
+    }
+    map.insert(key, resolved.to_string());
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = write_atomic(&path, &bytes);
+    }
+}
+
+/// Records one worker run's outcome and wall time under `key` (typically the resolved model ID) in
+/// `dir/model-record.json`, keeping the latest [`MAX_RECORD_RUNS`] runs.
+pub fn record_run(dir: &Path, key: &str, ok: bool, seconds: f64) {
+    if key.is_empty() {
+        return;
+    }
+    let path = dir.join("model-record.json");
+    let mut map: HashMap<String, Vec<(bool, u64)>> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let runs = map.entry(key.to_string()).or_default();
+    runs.push((ok, seconds.max(0.0).round() as u64));
+    if runs.len() > MAX_RECORD_RUNS {
+        let drop = runs.len() - MAX_RECORD_RUNS;
+        runs.drain(..drop);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = write_atomic(&path, &bytes);
+    }
+}
+
+/// Summary of recent runs recorded for `key` in `dir/model-record.json`, e.g. `3 runs (100% ok), median 98 s`.
+pub fn format_record(dir: &Path, key: &str) -> Option<String> {
+    let map: HashMap<String, Vec<(bool, u64)>> =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("model-record.json")).ok()?).ok()?;
+    let runs = map.get(key).filter(|r| !r.is_empty())?;
+    let n = runs.len();
+    let ok = runs.iter().filter(|(o, _)| *o).count();
+    let pct = (ok * 100 + n / 2) / n;
+    let mut secs: Vec<u64> = runs.iter().map(|(_, s)| *s).collect();
+    secs.sort_unstable();
+    let med = secs[n / 2];
+    if n == 1 {
+        Some(format!("1 run ({pct}% ok), {med} s"))
+    } else {
+        Some(format!("{n} runs ({pct}% ok), median {med} s"))
+    }
+}
+
+fn claude_settings_default(home: &Path, alias: &str) -> Option<String> {
+    if alias.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(home.join(".claude").join("settings.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let var = format!("ANTHROPIC_DEFAULT_{}_MODEL", alias.to_ascii_uppercase());
+    val.pointer(&format!("/env/{var}"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Concrete model ID for `m`, from live observations (`seen`) and Claude settings fallback when `m.model` is an alias.
+pub fn resolved_model_for(
+    m: &ModelCfg,
+    seen: &HashMap<String, String>,
+    home: Option<&Path>,
+) -> Option<String> {
+    match m.provider {
+        Provider::Agy => Some(m.id.clone()),
+        Provider::Claude => seen
+            .get(&provider_key(Provider::Claude, &m.model))
+            .cloned()
+            .or_else(|| home.and_then(|h| claude_settings_default(h, &m.model))),
+        Provider::Codex => (!m.model.is_empty())
+            .then(|| m.model.clone())
+            .or_else(|| seen.get(&provider_key(Provider::Codex, "")).cloned()),
+        Provider::Fake => Some(m.model.clone()),
+    }
+}
+
+/// Splits a versioned model ID into `(family_prefix, version_numbers)` when it ends with numeric version segments
+/// (e.g. `foo-bar-5-6` → `("foo-bar", [5, 6])`, `foo-6.3` → `("foo", [6, 3])`).
+pub fn parse_family_version(id: &str) -> Option<(String, Vec<u32>)> {
+    let parts: Vec<&str> = id.split('-').collect();
+    let mut nums_rev: Vec<Vec<u32>> = Vec::new();
+    let mut split = parts.len();
+    while split > 1 {
+        let seg = parts[split - 1];
+        let parsed: Option<Vec<u32>> = seg
+            .split('.')
+            .map(|p| (!p.is_empty()).then(|| p.parse::<u32>().ok()).flatten())
+            .collect();
+        let Some(vs) = parsed else {
+            break;
+        };
+        nums_rev.push(vs);
+        split -= 1;
+    }
+    if nums_rev.is_empty() {
+        return None;
+    }
+    let version: Vec<u32> = nums_rev.into_iter().rev().flatten().collect();
+    Some((parts[..split].join("-"), version))
+}
+
+/// If any entry in `all` shares `resolved`'s family with a strictly higher version, returns the newest such
+/// `(cfg_id, resolved_id)`.
+pub fn older_than<'a>(
+    resolved: &str,
+    all: &'a [(String, Option<String>)],
+) -> Option<(&'a str, &'a str)> {
+    let (fam, ver) = parse_family_version(resolved)?;
+    all.iter()
+        .filter_map(|(id, res)| {
+            let r = res.as_deref()?;
+            let (f, v) = parse_family_version(r)?;
+            (f == fam && v > ver).then_some((v, id.as_str(), r))
+        })
+        .max_by(|(v1, _, _), (v2, _, _)| v1.cmp(v2))
+        .map(|(_, id, r)| (id, r))
+}
+
+/// Formats one line per available model: id, pool, resolved version, version-lag warning, observed record and note.
+pub fn format_models(cfg: &Config, dir: Option<&Path>, home: Option<&Path>) -> String {
+    format_models_with(cfg, dir, home, crate::router::provider_available)
+}
+
+pub fn format_models_with(
+    cfg: &Config,
+    dir: Option<&Path>,
+    home: Option<&Path>,
+    available: impl Fn(Provider) -> bool,
+) -> String {
+    let seen: HashMap<String, String> = dir
+        .and_then(|d| std::fs::read_to_string(d.join("resolved-models.json")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let usable: Vec<&ModelCfg> = cfg
+        .models
+        .iter()
+        .filter(|m| available(m.provider))
+        .collect();
+    let resolved: Vec<(String, Option<String>)> = usable
+        .iter()
+        .map(|m| (m.id.clone(), resolved_model_for(m, &seen, home)))
+        .collect();
+    let mut out = String::new();
+    for (m, (_, res)) in usable.iter().zip(&resolved) {
+        let mut parts: Vec<String> = Vec::new();
+        match res {
+            Some(r) if r != &m.id => parts.push(format!("→ {r}")),
+            None if m.provider == Provider::Codex && m.model.is_empty() => {
+                parts.push("(default)".into())
+            }
+            _ => {}
+        }
+        if let Some(r) = res
+            && let Some((other_id, other_r)) = older_than(r, &resolved)
+        {
+            parts.push(format!("older than {other_id} ({other_r})"));
+        }
+        let key = res.as_deref().unwrap_or(&m.id);
+        if let Some(rec) = dir.and_then(|d| format_record(d, key)) {
+            parts.push(rec);
+        }
+        if let Some(note) = res
+            .as_deref()
+            .and_then(|r| cfg.model_notes.get(r))
+            .or_else(|| cfg.model_notes.get(&m.id))
+            .filter(|n| !n.is_empty())
+        {
+            parts.push(note.clone());
+        }
+        if parts.is_empty() {
+            out += &format!("model {}  [{}]\n", m.id, m.pool);
+        } else {
+            out += &format!("model {}  [{}]  {}\n", m.id, m.pool, parts.join("; "));
+        }
+    }
+    out
 }
 
 /// Reads quota for every distinct pool in `cfg.models`. Never errors.

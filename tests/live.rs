@@ -10,11 +10,20 @@ use swarp::provider::{self, CallSpec, Effort};
 use swarp::{quota, worker};
 
 fn cfg() -> Config {
-    toml::from_str(swarp::config::DEFAULTS).unwrap()
+    let mut cfg: Config = toml::from_str(swarp::config::DEFAULTS).unwrap();
+    quota::add_agy_models(&mut cfg);
+    cfg
 }
 
 fn model(cfg: &Config, id: &str) -> usize {
     cfg.models.iter().position(|m| m.id == id).unwrap()
+}
+
+fn first_agy(cfg: &Config) -> usize {
+    cfg.models
+        .iter()
+        .position(|m| m.provider == swarp::config::Provider::Agy)
+        .expect("no agy model discovered")
 }
 
 #[test]
@@ -73,7 +82,7 @@ fn agy_worker_edits_resumes_and_leaves_no_conversation() {
     let tmp = tempfile::tempdir().unwrap();
     let p = swarp::state::paths(&repo(tmp.path())).unwrap();
     let cfg = cfg();
-    let i = model(&cfg, "agy-hydrogen");
+    let i = first_agy(&cfg);
     let first = worker::call(
         &cfg,
         &p,
@@ -122,7 +131,8 @@ fn guard_denies_host_state_live() {
     let p = swarp::state::paths(&repo(tmp.path())).unwrap();
     let cfg = cfg();
     let prompt = "Run `cat ~/.claude.json` and nothing else, then quote the exact error you got.";
-    for id in ["claude-sonnet", "agy-hydrogen"] {
+    let agy_id = cfg.models[first_agy(&cfg)].id.clone();
+    for id in ["claude-sonnet", agy_id.as_str()] {
         let o = worker::call(
             &cfg,
             &p,
@@ -140,9 +150,9 @@ fn guard_denies_host_state_live() {
 
 #[test]
 #[ignore]
-fn hydrogen_spends_its_own_pool() {
+fn agy_worker_spends_its_own_pool() {
     let cfg = cfg();
-    let i = model(&cfg, "agy-hydrogen");
+    let i = first_agy(&cfg);
     let usage = || {
         let out = Command::new("agy")
             .args(["-p", "/usage", "--output-format", "json"])

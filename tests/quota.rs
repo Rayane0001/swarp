@@ -204,3 +204,110 @@ fn quota_prints_reset_times_on_the_local_clock() {
         "{out}"
     );
 }
+
+#[test]
+fn resolved_models_flag_older_versions_and_show_live_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    // Sonnet comes from Claude settings fallback; Opus comes from a live statusline observation.
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-sonnet-5-6"}}"#,
+    )
+    .unwrap();
+    quota::record_resolved_model(
+        &cache,
+        swarp::config::Provider::Claude,
+        "opus",
+        "claude-opus-5-6",
+    );
+    // Record runs separately for 5-5 and 5-6: upgrading must not mix versions.
+    quota::record_run(&cache, "claude-opus-5-5", true, 175.0);
+    quota::record_run(&cache, "claude-opus-5-6", true, 90.0);
+    quota::record_run(&cache, "claude-opus-5-6", true, 110.0);
+    quota::record_run(&cache, "claude-opus-5-6", false, 130.0);
+
+    let mut cfg: swarp::config::Config = toml::from_str(swarp::config::DEFAULTS).unwrap();
+    let agy = swarp::config::agy_families(
+        include_str!("fixtures/agy_models.txt"),
+        include_str!("fixtures/agy_usage.json"),
+        &cfg.agy_exclude,
+    );
+    cfg.models.splice(0..0, agy);
+
+    let out = quota::format_models_with(&cfg, Some(&cache), Some(&home), |_| true);
+    assert!(
+        out.contains(
+            "model claude-opus  [claude]  → claude-opus-5-6; 3 runs (67% ok), median 110 s"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("model claude-sonnet  [claude]  → claude-sonnet-5-6"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "model claude-opus-5-5  [Claude and GPT models]  older than claude-opus (claude-opus-5-6); 1 run (100% ok), 175 s"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "model claude-sonnet-5-5  [Claude and GPT models]  older than claude-sonnet (claude-sonnet-5-6)"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("model codex  [codex]  (default)"), "{out}");
+    assert!(
+        !out.lines()
+            .find(|l| l.starts_with("model gemini-4-argon "))
+            .unwrap()
+            .contains("older than"),
+        "{out}"
+    );
+}
+
+#[test]
+fn statusline_records_concrete_claude_model() {
+    let xdg = tempfile::tempdir().unwrap();
+    let payload = CLAUDE.replace("claude-opus-5-5", "claude-opus-5-6");
+    let mut c = Command::new(common::bin())
+        .arg("statusline")
+        .env("XDG_CACHE_HOME", xdg.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    assert!(c.wait_with_output().unwrap().status.success());
+    let seen: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(xdg.path().join("swarp/resolved-models.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(seen["claude:opus"], "claude-opus-5-6");
+}
+
+#[test]
+fn parse_family_version_handles_versions_and_ignores_codenames() {
+    assert_eq!(
+        quota::parse_family_version("claude-opus-5-6"),
+        Some(("claude-opus".into(), vec![5, 6]))
+    );
+    assert_eq!(
+        quota::parse_family_version("gpt-6.4"),
+        Some(("gpt".into(), vec![6, 4]))
+    );
+    assert_eq!(quota::parse_family_version("claude-opus"), None);
+    assert_eq!(quota::parse_family_version("gemini-4-neon"), None);
+    assert_eq!(quota::parse_family_version("gemini-helium"), None);
+    assert_eq!(quota::claude_alias_from_id("claude-opus-5-6"), Some("opus"));
+    assert_eq!(quota::claude_alias_from_id("claude-opus"), None);
+}

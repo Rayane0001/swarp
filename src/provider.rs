@@ -34,6 +34,8 @@ pub struct CallSpec<'a> {
 pub struct Parsed {
     pub answer: Option<String>,
     pub session: Option<String>,
+    /// Actual model version reported by the provider CLI (e.g. from Claude `modelUsage`), when present.
+    pub resolved_model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
@@ -96,23 +98,26 @@ pub fn argv(spec: &CallSpec) -> Vec<String> {
         ],
         // Codex runs in its own sandbox, limited to the repository, instead of under the guard; it keeps no
         // conversation, so a resume never reaches it (worker::call refuses keep and resume first).
-        Provider::Codex => vec![
-            "codex".into(),
-            "exec".into(),
-            "--json".into(),
-            "--ephemeral".into(),
-            "--ignore-user-config".into(),
-            "--sandbox".into(),
-            "workspace-write".into(),
-            "-c".into(),
-            "sandbox_workspace_write.network_access=true".into(),
-            "-c".into(),
-            format!("model_reasoning_effort=\"{effort}\""),
-            "--model".into(),
-            model,
-            "--".into(),
-            spec.prompt.into(),
-        ],
+        Provider::Codex => {
+            let mut a = vec![
+                "codex".into(),
+                "exec".into(),
+                "--json".into(),
+                "--ephemeral".into(),
+                "--ignore-user-config".into(),
+                "--sandbox".into(),
+                "workspace-write".into(),
+                "-c".into(),
+                "sandbox_workspace_write.network_access=true".into(),
+                "-c".into(),
+                format!("model_reasoning_effort=\"{effort}\""),
+            ];
+            if !model.is_empty() {
+                a.extend(["--model".into(), model]);
+            }
+            a.extend(["--".into(), spec.prompt.into()]);
+            a
+        }
         Provider::Fake => vec![
             "fake".into(),
             "-p".into(),
@@ -209,10 +214,18 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
         .unwrap_or_default()
         .to_string();
     let (input_tokens, output_tokens, cache_read_tokens) = usage(obj, cache_key);
+    let resolved_model = match provider {
+        Provider::Claude => claude_resolved_model(&val, obj),
+        _ => obj["model"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+            .map(String::from),
+    };
     let limit_hit = !ok && is_limit(&text.to_ascii_lowercase()) || obj["api_error_status"] == 429;
     Parsed {
         answer: ok.then(|| text.clone()),
         session: session.map(String::from),
+        resolved_model,
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -226,6 +239,39 @@ pub fn parse(provider: Provider, stdout: &str) -> Parsed {
     }
 }
 
+/// Primary concrete model ID reported by a Claude CLI result (`modelUsage`, else the last `assistant` event).
+fn claude_resolved_model(val: &Value, obj: &Value) -> Option<String> {
+    if let Some(map) = obj["modelUsage"].as_object() {
+        let best = map
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && !k.starts_with('<'))
+            .max_by(|(k1, v1), (k2, v2)| {
+                let score = |v: &Value| {
+                    let cost = v["costUSD"].as_f64().unwrap_or(0.0);
+                    let toks = v["inputTokens"].as_u64().unwrap_or(0)
+                        + v["outputTokens"].as_u64().unwrap_or(0)
+                        + v["cacheReadInputTokens"].as_u64().unwrap_or(0);
+                    (cost, toks)
+                };
+                let (c1, t1) = score(v1);
+                let (c2, t2) = score(v2);
+                c1.total_cmp(&c2).then(t1.cmp(&t2)).then(k1.cmp(k2))
+            })
+            .map(|(k, _)| k.clone());
+        if best.is_some() {
+            return best;
+        }
+    }
+    val.as_array().and_then(|arr| {
+        arr.iter()
+            .rev()
+            .filter(|e| e["type"] == "assistant")
+            .find_map(|e| e["message"]["model"].as_str())
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+            .map(String::from)
+    })
+}
+
 /// Parses `codex exec --json` events: the thread id, the last agent message, the usage of every turn, and why
 /// the turn failed if it did. Stream errors before a completed turn may be retries, so only the last one counts.
 fn parse_codex(stdout: &str) -> Parsed {
@@ -235,6 +281,13 @@ fn parse_codex(stdout: &str) -> Parsed {
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
     {
+        if let Some(m) = e["model"]
+            .as_str()
+            .or_else(|| e["item"]["model"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            p.resolved_model = Some(m.into());
+        }
         let n = |k: &str| e["usage"][k].as_u64().unwrap_or(0);
         match e["type"].as_str() {
             Some("thread.started") => p.session = e["thread_id"].as_str().map(String::from),

@@ -85,8 +85,8 @@ swarp host install   # the skill for each coordinator on PATH; for Claude Code a
 ```
 
 Then ask your coding agent for your change and add "use swarp". Name another provider's model ("give the tests to
-Codex") to put part of the work there. Codex models are set in `~/.config/swarp/config.toml`; agy models are found
-automatically.
+Codex") to put part of the work there. Codex follows its default model unless set in `~/.config/swarp/config.toml`;
+agy models are found automatically.
 
 ## Commands
 
