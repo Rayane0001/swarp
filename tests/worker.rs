@@ -67,6 +67,7 @@ fn a_call_runs_in_the_repository_and_is_recorded() {
     assert_eq!(l.len(), 1);
     for k in [
         "ts",
+        "provider",
         "model_id",
         "effort",
         "session",
@@ -80,6 +81,7 @@ fn a_call_runs_in_the_repository_and_is_recorded() {
     ] {
         assert!(l[0].get(k).is_some(), "ledger lacks {k}");
     }
+    assert_eq!(l[0]["provider"], "fake");
     assert_eq!(
         (l[0]["input_tokens"].as_u64(), l[0]["failed"].is_null()),
         (Some(10), true)

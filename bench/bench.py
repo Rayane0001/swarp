@@ -122,7 +122,8 @@ def setup(t, wt):
     # Workers on the coordinator's own pool are refused below `host_reserve`; the Claude window is the only pool here.
     # The file stays out of every measurement.
     (wt / "swarp.toml").write_text("host_reserve = 0.10\n")
-    sh("cargo test --no-run -q", wt)  # warms the build before the clock starts; a replay's new tests cannot compile yet
+    if (wt / "Cargo.toml").exists():
+        sh("cargo test --no-run -q", wt)  # warms the build before the clock starts; a replay's new tests cannot compile yet
     return git(wt, "rev-parse", "HEAD").strip()
 
 
@@ -153,7 +154,7 @@ def fingerprint(paths):
 def measure(t, wt, base):
     """Checks, test integrity and diff size of the finished tree, and what `swarp work` workers spent."""
     code, out = sh(t.get("check", "cargo test -q"), wt, 1800)
-    _, clippy = sh("cargo clippy -q --all-targets", wt, 1800)
+    _, clippy = sh("cargo clippy -q --all-targets", wt, 1800) if (wt / "Cargo.toml").exists() else (0, "")
     untouched = all((wt / f).exists() and (wt / f).read_text() == git(t["repo"], "show", f"{t['commit']}:{f}") for f in t["tests"])
     git(wt, "add", "-A")
     scope = ["--", ".", *(f":(exclude){f}" for f in t["tests"]), ":(exclude)swarp.toml"]
@@ -173,7 +174,18 @@ def measure(t, wt, base):
         "largest_file": max((len(f.read_bytes().splitlines()) for f in changed if f.is_file()), default=0),
         "swarp_work_calls": len(ledger),
         "swarp_work_cost_usd": sum(r.get("cost_usd") or 0 for r in ledger),
-        "agy_tokens": sum(r["input_tokens"] + r["output_tokens"] for r in ledger if not r["model_id"].startswith("claude")),
+        "agy_tokens": sum(
+            r["input_tokens"] + r["output_tokens"]
+            for r in ledger
+            if r.get("provider") == "agy"
+            or ("provider" not in r and r.get("cost_usd") is None and r.get("model_id") != "codex")
+        ),
+        "codex_tokens": sum(
+            r["input_tokens"] + r["output_tokens"]
+            for r in ledger
+            if r.get("provider") == "codex"
+            or ("provider" not in r and r.get("model_id") == "codex")
+        ),
     }
 
 

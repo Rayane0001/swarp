@@ -98,7 +98,10 @@ impl Board {
         (0..self.pieces.len())
             .rev()
             .filter(|&i| ready(&self.pieces[i]))
-            .max_by_key(|&i| (self.landed(&self.pieces[i]), self.chain(&self.pieces[i]).0))
+            .max_by_key(|&i| {
+                let p = &self.pieces[i];
+                (self.landed(p), !p.agents.is_empty(), self.chain(p).0)
+            })
     }
 
     fn all_landed(&self) -> bool {
@@ -190,15 +193,25 @@ impl Board {
     }
 }
 
+fn clean_path(raw: &str) -> String {
+    let clean: std::path::PathBuf = Path::new(raw)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let s = clean.to_string_lossy().into_owned();
+    if s.is_empty() { raw.into() } else { s }
+}
+
 /// `plan` is rules, then pieces: a `PIECE name` line, its `files:`, `waits:`, `for:`, `lines:` and `check:` lines, its text.
 fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
-    let (mut rules, mut pieces) = (String::new(), Vec::<Piece>::new());
+    let (mut rules, mut pieces, mut in_header) = (String::new(), Vec::<Piece>::new(), false);
     for line in plan.lines() {
         if let Some(name) = line.strip_prefix("PIECE ") {
             pieces.push(Piece {
                 name: name.trim().into(),
                 ..Default::default()
             });
+            in_header = true;
             continue;
         }
         let Some(p) = pieces.last_mut() else {
@@ -206,19 +219,35 @@ fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
             continue;
         };
         let words = |v: &str| v.split_whitespace().map(String::from).collect();
-        match line.split_once(':') {
-            Some(("files", v)) => p.files = words(v),
-            Some(("waits", v)) => p.waits = words(v),
-            Some(("for", v)) => p.agents = words(v),
-            Some(("lines", v)) => {
-                p.lines = v
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("{}: lines must be a number", p.name))?
+        if in_header {
+            match line.split_once(':') {
+                Some(("files", v)) => {
+                    p.files = v.split_whitespace().map(clean_path).collect();
+                    continue;
+                }
+                Some(("waits", v)) => {
+                    p.waits = words(v);
+                    continue;
+                }
+                Some(("for", v)) => {
+                    p.agents = words(v);
+                    continue;
+                }
+                Some(("lines", v)) => {
+                    p.lines = v
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("{}: lines must be a number", p.name))?;
+                    continue;
+                }
+                Some(("check", v)) => {
+                    p.check = v.trim().into();
+                    continue;
+                }
+                _ => in_header = false,
             }
-            Some(("check", v)) => p.check = v.trim().into(),
-            _ => p.text += &format!("{line}\n"),
         }
+        p.text += &format!("{line}\n");
     }
     if let Some(p) = pieces.iter().find(|p| p.check.is_empty()) {
         bail!("{} has no check", p.name);
@@ -283,7 +312,7 @@ fn unread(p: &Paths, files: Option<&[String]>) -> Result<String> {
         }
         Some(files) => {
             for f in files {
-                let added = git(p, &["add", "-Af", "--", f]);
+                let added = git(p, &["add", "-A", "--", f]);
                 // A planned file that was never made is no error.
                 if p.repo.join(f).exists() {
                     added?;
@@ -406,9 +435,21 @@ fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result
         held.with_context(|| format!("{agent} holds no piece: run `swarp next {agent}`"))
     };
     // Its check needs what it was written against.
-    let check = poll(p, end, |b| {
+    let (check, wait_notes) = poll(p, end, |b| {
         let q = &b.pieces[mine(b)?];
-        Ok(b.landed(q).then(|| q.check.clone()))
+        if !b.landed(q) {
+            return Ok(None);
+        }
+        let notes: Vec<String> = q
+            .waits
+            .iter()
+            .filter_map(|w| b.get(w))
+            .filter_map(|w| {
+                let n = w.note.as_deref().filter(|s| !s.trim().is_empty())?;
+                Some(format!("## {}, landed\n{n}", w.name))
+            })
+            .collect();
+        Ok(Some((q.check.clone(), notes.join("\n"))))
     })?
     .context("a piece this one waits on has not landed yet: run the same command again")?;
     // A check that ends in `| tail` still fails with what it pipes.
@@ -420,8 +461,13 @@ fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout);
         let lines: Vec<&str> = text.lines().collect();
+        let extra = if wait_notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nLanded dependencies:\n{wait_notes}")
+        };
         bail!(
-            "the check failed ({}), the piece is still yours:\n{}",
+            "the check failed ({}), the piece is still yours:\n{}{extra}",
             out.status,
             lines[lines.len().saturating_sub(TAIL)..].join("\n")
         );

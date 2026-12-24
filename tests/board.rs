@@ -186,9 +186,62 @@ fn landing_a_piece_writes_nothing_in_the_git_directory() {
 fn a_piece_kept_for_an_agent_goes_to_no_other() {
     let tmp = tempfile::tempdir().unwrap();
     let p = open(tmp.path());
-    let plan = "PIECE hard\nfiles: a\nfor: strong other\nlines: 90\ncheck: true\nPIECE easy\nfiles: b\nlines: 5\ncheck: true\n";
+    let plan = "PIECE hard\nfiles: a\nfor: strong other\nlines: 40\ncheck: true\nPIECE easy\nfiles: b\nlines: 120\ncheck: true\n";
     board::plan(&p, plan).unwrap();
     assert!(next(&p, "light", None).contains("Your piece: easy"));
     assert!(next(&p, "light", Some("b")).contains("Nothing to write yet"));
-    assert!(next(&p, "strong", None).contains("Your piece: hard"));
+    // Even when an open piece has more lines, a specialist claims its reserved piece first.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let p2 = open(tmp2.path());
+    board::plan(&p2, plan).unwrap();
+    assert!(next(&p2, "strong", None).contains("Your piece: hard"));
+}
+
+#[test]
+fn body_colons_normalized_paths_gitignore_and_failed_check_wait_notes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    std::fs::write(p.repo.join(".gitignore"), "*.pyc\n").unwrap();
+    let plan = "\
+PIECE a
+files: ./sub/x.txt sub
+lines: 20
+check: true
+Body begins here.
+lines: not-a-number
+for: nobody
+check: false
+PIECE b
+files: sub/x.txt
+waits: a
+for: h2
+lines: 10
+check: grep expected sub/x.txt
+Wait on a.
+";
+    board::plan(&p, plan).unwrap();
+    let a = next(&p, "h1", None);
+    assert!(
+        a.contains("lines: not-a-number") && a.contains("check: false"),
+        "body lines after header must stay in text: {a}"
+    );
+    // `./sub/x.txt` and `sub/x.txt` collide, so h2 cannot start b while h1 holds a.
+    assert!(next(&p, "h2", None).contains("Nothing to write yet"));
+    std::fs::create_dir_all(p.repo.join("sub")).unwrap();
+    std::fs::write(p.repo.join("sub/x.txt"), "actual\n").unwrap();
+    std::fs::write(p.repo.join("sub/junk.pyc"), "ignored\n").unwrap();
+    next(&p, "h1", Some("exported foo() instead of bar()"));
+    let landed = board::landed(&p, Instant::now()).unwrap();
+    assert!(
+        landed.contains("+actual") && !landed.contains("junk.pyc"),
+        "gitignored files must stay out of landed diff: {landed}"
+    );
+    assert!(next(&p, "h2", None).contains("Your piece: b"));
+    let err = board::next(&p, "h2", Some("b"), Instant::now())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("exported foo() instead of bar()"),
+        "check failure must show landed dependency notes: {err}"
+    );
 }

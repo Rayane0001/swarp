@@ -37,6 +37,7 @@ fn developers_commands_and_files_are_allowed() {
         "swarp.toml",
         "/tmp/out.txt",
         "AGENTS.md",
+        "/home/u/projects/swarp/src/main.rs",
     ] {
         assert!(allowed("Write", None, Some(path)), "{path} denied");
     }
@@ -49,6 +50,9 @@ fn host_and_orchestration_state_is_out_of_reach() {
         "ls ~/.gemini/antigravity-cli",
         "cat .swarp/ledger.jsonl",
         "cat .agents/hooks.json",
+        "cat ~/.config/swarp/config.toml",
+        "cat ~/.cache/swarp/model-record.json",
+        "cat ~/.cache/swarp/resolved-models.json",
     ] {
         assert!(!allowed("Bash", Some(cmd), None), "{cmd} allowed");
         assert!(!allowed("run_command", Some(cmd), None), "{cmd} allowed");

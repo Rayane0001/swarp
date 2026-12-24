@@ -15,9 +15,17 @@ const PRIVATE: &[&str] = &[
     "antigravity-cli",
     ".agents/",
     ".swarp/",
-    "/swarp/",
+    "/.config/swarp/",
+    "/.cache/swarp/",
+    "/.local/share/swarp/",
+    "/.local/state/swarp/",
+    "/application support/swarp/",
+    "/caches/swarp/",
     "claude-usage.json",
     "agy-usage.json",
+    "agy-models.txt",
+    "resolved-models.json",
+    "model-record.json",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -485,24 +485,37 @@ pub fn claude_alias_from_id(id: &str) -> Option<&str> {
         .then_some(family)
 }
 
+fn with_cache_lock(dir: &Path, f: impl FnOnce()) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(lock) = std::fs::File::create(dir.join("cache.lock"))
+        && lock.lock().is_ok()
+    {
+        f();
+    }
+}
+
 /// Records the concrete model version observed for `(provider, alias)` in `dir/resolved-models.json`.
 pub fn record_resolved_model(dir: &Path, provider: Provider, alias: &str, resolved: &str) {
     if resolved.is_empty() || resolved.starts_with('<') {
         return;
     }
-    let path = dir.join("resolved-models.json");
-    let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let key = provider_key(provider, alias);
-    if map.get(&key).map(String::as_str) == Some(resolved) {
-        return;
-    }
-    map.insert(key, resolved.to_string());
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        let _ = write_atomic(&path, &bytes);
-    }
+    with_cache_lock(dir, || {
+        let path = dir.join("resolved-models.json");
+        let mut map: HashMap<String, String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let key = provider_key(provider, alias);
+        if map.get(&key).map(String::as_str) == Some(resolved) {
+            return;
+        }
+        map.insert(key, resolved.to_string());
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = write_atomic(&path, &bytes);
+        }
+    });
 }
 
 /// Records one worker run's outcome and wall time under `key` (typically the resolved model ID) in
@@ -511,20 +524,22 @@ pub fn record_run(dir: &Path, key: &str, ok: bool, seconds: f64) {
     if key.is_empty() {
         return;
     }
-    let path = dir.join("model-record.json");
-    let mut map: HashMap<String, Vec<(bool, u64)>> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let runs = map.entry(key.to_string()).or_default();
-    runs.push((ok, seconds.max(0.0).round() as u64));
-    if runs.len() > MAX_RECORD_RUNS {
-        let drop = runs.len() - MAX_RECORD_RUNS;
-        runs.drain(..drop);
-    }
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        let _ = write_atomic(&path, &bytes);
-    }
+    with_cache_lock(dir, || {
+        let path = dir.join("model-record.json");
+        let mut map: HashMap<String, Vec<(bool, u64)>> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let runs = map.entry(key.to_string()).or_default();
+        runs.push((ok, seconds.max(0.0).round() as u64));
+        if runs.len() > MAX_RECORD_RUNS {
+            let drop = runs.len() - MAX_RECORD_RUNS;
+            runs.drain(..drop);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = write_atomic(&path, &bytes);
+        }
+    });
 }
 
 /// Summary of recent runs recorded for `key` in `dir/model-record.json`, e.g. `3 runs (100% ok), median 98 s`.

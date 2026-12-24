@@ -84,6 +84,7 @@ pub fn call(
     }
     append_ledger(
         p,
+        m.provider,
         &m.id,
         effort,
         &parsed,
@@ -193,13 +194,22 @@ fn agy_slot(p: &Paths) -> std::io::Result<std::fs::File> {
     }
 }
 
+fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Writes agy's worker agent and guard hook under `.agents/` in `repo`, kept out of git.
 pub fn setup_agy(repo: &Path, guard_bin: &Path) -> Result<()> {
     let agents = repo.join(".agents").join("agents");
     std::fs::create_dir_all(&agents)
         .with_context(|| format!("cannot create {}", agents.display()))?;
-    std::fs::write(
-        agents.join("worker.md"),
+    write_if_changed(
+        &agents.join("worker.md"),
         "---\nname: worker\ndescription: Worker agent\ntools: [read_file, edit_file, write_file, run_command, finish]\n---\n",
     )?;
     let guard = format!(
@@ -207,9 +217,9 @@ pub fn setup_agy(repo: &Path, guard_bin: &Path) -> Result<()> {
         provider::shell_quote(&guard_bin.to_string_lossy())
     );
     let hooks = json!({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": guard}]}]}});
-    std::fs::write(
-        repo.join(".agents").join("hooks.json"),
-        format!("{}\n", serde_json::to_string_pretty(&hooks)?),
+    write_if_changed(
+        &repo.join(".agents").join("hooks.json"),
+        &format!("{}\n", serde_json::to_string_pretty(&hooks)?),
     )?;
     state::exclude(repo, ".agents/")
 }
@@ -292,8 +302,10 @@ pub fn ledger_rows(p: &Paths) -> Vec<Value> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_ledger(
     p: &Paths,
+    provider: Provider,
     model: &str,
     effort: Effort,
     parsed: &Parsed,
@@ -312,6 +324,7 @@ fn append_ledger(
     let added = |key: &str, total: u64| total.saturating_sub(earlier(key));
     let entry = json!({
         "ts": state::rfc3339(state::now()),
+        "provider": provider,
         "model_id": model,
         "resolved_model": parsed.resolved_model,
         "effort": effort.as_str(),
