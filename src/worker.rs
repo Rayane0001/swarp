@@ -35,6 +35,22 @@ pub fn call(
     keep: bool,
     timeout_s: u64,
 ) -> Outcome {
+    call_with_scope(cfg, p, model, effort, prompt, resume, keep, timeout_s, None)
+}
+
+/// Like [`call`], optionally restricting file-modifying tools via `swarp guard` to `allowed_files`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_with_scope(
+    cfg: &Config,
+    p: &Paths,
+    model: usize,
+    effort: Effort,
+    prompt: &str,
+    resume: Option<&str>,
+    keep: bool,
+    timeout_s: u64,
+    allowed_files: Option<&[String]>,
+) -> Outcome {
     let m = &cfg.models[model];
     // Taken before the clock starts: waiting for a slot is not the worker's time.
     let slot = (m.provider == Provider::Agy)
@@ -45,7 +61,18 @@ pub fn call(
         Err("codex workers keep no conversation: --keep and --resume need another model".into())
     } else {
         slot.map_err(|e| format!("worker setup failed: {e}"))
-            .and_then(|_slot| launch(cfg, p, model, effort, prompt, resume, timeout_s))
+            .and_then(|_slot| {
+                launch(
+                    cfg,
+                    p,
+                    model,
+                    effort,
+                    prompt,
+                    resume,
+                    timeout_s,
+                    allowed_files,
+                )
+            })
     };
     let (parsed, failed) = match ran {
         Ok(out) => {
@@ -100,6 +127,7 @@ pub fn call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch(
     cfg: &Config,
     p: &Paths,
@@ -108,6 +136,7 @@ fn launch(
     prompt: &str,
     resume: Option<&str>,
     timeout_s: u64,
+    allowed_files: Option<&[String]>,
 ) -> Result<std::process::Output, String> {
     let m = &cfg.models[model];
     let iso = private_tempdir().map_err(|e| format!("worker setup failed: {e}"))?;
@@ -158,6 +187,10 @@ fn launch(
         .env("XDG_CACHE_HOME", iso.path().join("cache"))
         .env("XDG_DATA_HOME", iso.path().join("data"))
         .env("TMPDIR", iso.path().join("tmp"));
+    if let Some(files) = allowed_files.filter(|f| !f.is_empty()) {
+        cmd.env("SWARP_REPO_ROOT", &p.repo)
+            .env("SWARP_ALLOWED_FILES", files.join("\n"));
+    }
     let stdin = (m.provider == Provider::Fake).then_some(prompt.as_bytes());
     // For agy a backstop only: its own --print-timeout normally ends it first, with its usage.
     let grace = if m.provider == Provider::Agy { 120 } else { 0 };

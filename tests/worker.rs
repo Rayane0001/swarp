@@ -432,3 +432,78 @@ fn codex_workers_answer_from_their_events_and_refuse_to_keep_a_conversation() {
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(text(&o).contains("keep no conversation"), "{}", text(&o));
 }
+
+#[test]
+fn work_agent_claims_lands_and_rolls_back_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_ok = format!(
+        "fake_command = \"echo ok > a.txt && sh '{SCRIPT}'\"\n{}",
+        fake_model("one")
+    );
+    // Initialize board in the test repo.
+    let o = swarp(tmp.path(), &cfg_ok, &["start"], &[]);
+    assert!(o.status.success(), "{}", text(&o));
+    let mut plan_cmd = swarp_cmd(tmp.path(), &cfg_ok, &["plan"], &[]);
+    plan_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = plan_cmd.spawn().unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"PIECE first\nfiles: a.txt\nfor: agy1\nlines: 10\ncheck: grep -q ok a.txt\nWrite ok.\n\
+              PIECE second\nfiles: b.txt\nfor: agy1\nlines: 10\ncheck: grep -q must_match b.txt\nWrite must_match.\n",
+        )
+        .unwrap();
+    let po = child.wait_with_output().unwrap();
+    assert!(po.status.success(), "{}", text(&po));
+
+    // Pre-populate b.txt so we verify rollback restores original content when `second` fails check.
+    let r = tmp.path().join("a & b/repo");
+    std::fs::write(r.join("b.txt"), "before\n").unwrap();
+
+    // Fake command verifies SWARP_ALLOWED_FILES, writes `a.txt` cleanly (landing `first`),
+    // then writes invalid content to `b.txt` (`second` fails check and rolls back).
+    let script = tmp.path().join("fake_board.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat > /dev/null\nif [ \"$SWARP_ALLOWED_FILES\" = \"a.txt\" ]; then\n  echo ok > a.txt\nelse\n  echo wrong > b.txt\nfi\necho '{\"conversation_id\":\"fake-1\",\"status\":\"SUCCESS\",\"response\":\"wrote file\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_tokens\":2}}'\n",
+    )
+    .unwrap();
+    let cfg = format!(
+        "fake_command = \"sh '{}'\"\n{}",
+        script.display(),
+        fake_model("one")
+    );
+    let o = swarp(
+        tmp.path(),
+        &cfg,
+        &[
+            "work", "--agent", "agy1", "--model", "one", "--effort", "medium",
+        ],
+        &[],
+    );
+    let out = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("landed first by agy1"), "{out}");
+    assert!(
+        out.contains("failed second by agy1") && out.contains("reverted piece files"),
+        "{out}"
+    );
+    // `first` landed cleanly; `second` rolled back `b.txt` to "before\n" and is now claimable by `coord`.
+    assert_eq!(std::fs::read_to_string(r.join("a.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        std::fs::read_to_string(r.join("b.txt")).unwrap(),
+        "before\n"
+    );
+    let next_out = swarp(tmp.path(), &cfg, &["next", "coord"], &[]);
+    assert!(
+        next_out.status.success() && text(&next_out).contains("Your piece: second"),
+        "{}",
+        text(&next_out)
+    );
+}

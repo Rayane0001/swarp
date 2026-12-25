@@ -5,8 +5,9 @@
 use crate::state::{Paths, now};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -489,7 +490,7 @@ pub fn next_with(p: &Paths, agent: &str, opts: NextOpts<'_>, end: Instant) -> Re
     Ok(out)
 }
 
-fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result<()> {
+fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result<i64> {
     let mine = |b: &Board| {
         let held = b.pieces.iter().position(|q| q.held_by(agent));
         held.with_context(|| format!("{agent} holds no piece: run `swarp next {agent}`"))
@@ -543,10 +544,157 @@ fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result
     with(p, |b| {
         let i = mine(b)?;
         b.pieces[i].diff = Some(unread(p, Some(&b.pieces[i].files))?);
-        b.pieces[i].seconds = now() - b.pieces[i].claimed;
+        let secs = now() - b.pieces[i].claimed;
+        b.pieces[i].seconds = secs;
         b.pieces[i].note = Some(note.into());
-        Ok(())
+        Ok(secs)
     })
+}
+
+/// A piece claimed directly by `swarp work --agent NAME`.
+#[derive(Debug, Clone)]
+pub struct Claimed {
+    pub name: String,
+    pub files: Vec<String>,
+    pub slot: usize,
+    pub prompt: String,
+}
+
+/// Claims the next ready piece for `agent` and builds a self-contained worker prompt from the board.
+/// Returns `Ok(None)` immediately when the board is closed, all pieces have landed, or no unclaimed
+/// piece remains that `agent` may write (or when `end` is reached).
+pub fn claim_worker(p: &Paths, agent: &str, end: Instant) -> Result<Option<Claimed>> {
+    let slot = with(p, |b| {
+        let pos = match b.agents.iter().position(|a| a == agent) {
+            Some(i) => i,
+            None => {
+                b.agents.push(agent.into());
+                b.agents.len() - 1
+            }
+        };
+        Ok(pos + 1)
+    })?;
+    let found = poll(p, end, |b| {
+        let mine = b.pieces.iter().position(|q| q.held_by(agent));
+        let Some(i) = mine.or_else(|| b.next(agent)) else {
+            if b.closed || b.all_landed() || (!b.pieces.is_empty() && !b.has_unclaimed_for(agent)) {
+                return Ok(Some(None));
+            }
+            return Ok(None);
+        };
+        if mine.is_none() {
+            b.pieces[i].holder = Some(agent.into());
+            b.pieces[i].claimed = now();
+        }
+        let mut prompt = format!(
+            "You are {agent}, an automated coding worker delivering ONE piece of a larger request in this repository.\n\
+             - Follow the repository's instructions (AGENTS.md or CLAUDE.md if present) and every rule below.\n\
+             - Edit ONLY the files listed under `files:` below (you may read any file in the repository).\n\
+             - Never run git commit, stash, checkout, reset, or full repository test suites: swarp runs your piece's check automatically after you finish.\n\
+             - Deliver clean, minimal, idiomatic code matching existing patterns.\n\
+             - End your final message with 2-4 concise lines listing what you created, changed, or exported so dependent pieces can use it.\n"
+        );
+        if !b.request.trim().is_empty() {
+            let _ = write!(prompt, "\n# The user's request\n{}\n", b.request.trim());
+        }
+        if !b.rules.trim().is_empty() {
+            let _ = write!(prompt, "\n# Rules\n{}\n", b.rules.trim());
+        }
+        prompt += &b.brief(i, slot);
+        Ok(Some(Some(Claimed {
+            name: b.pieces[i].name.clone(),
+            files: b.pieces[i].files.clone(),
+            slot,
+            prompt,
+        })))
+    })?;
+    Ok(found.flatten())
+}
+
+/// Runs the held piece's check (under any declared `lock:`) and lands it on the board, returning elapsed seconds.
+pub fn land_direct(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result<i64> {
+    land(p, agent, note, slot, end)
+}
+
+/// Releases the piece currently held by `agent` back to the queue, removing `agent` from any `for:` restriction
+/// so the coordinator or another helper can immediately pick it up.
+pub fn unclaim(p: &Paths, agent: &str) -> Result<Option<String>> {
+    with(p, |b| {
+        let Some(q) = b.pieces.iter_mut().find(|q| q.held_by(agent)) else {
+            return Ok(None);
+        };
+        q.holder = None;
+        q.claimed = 0;
+        q.agents.retain(|a| a != agent);
+        Ok(Some(q.name.clone()))
+    })
+}
+
+/// Pre-edit snapshot of a piece's declared `files:` for atomic rollback on worker failure without touching
+/// any other agent's files in the working tree.
+pub struct Snapshot {
+    roots: Vec<PathBuf>,
+    before: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Snapshot {
+    pub fn capture(repo: &Path, files: &[String]) -> Result<Self> {
+        let mut roots = Vec::new();
+        let mut before = BTreeMap::new();
+        for f in files {
+            let path = repo.join(f);
+            roots.push(path.clone());
+            collect_files(&path, &mut before)?;
+        }
+        Ok(Self { roots, before })
+    }
+
+    pub fn restore(&self) -> Result<()> {
+        for root in &self.roots {
+            remove_extra(root, &self.before)?;
+        }
+        for (path, bytes) in &self.before {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
+        Ok(())
+    }
+}
+
+fn collect_files(path: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_file() {
+        out.insert(path.to_path_buf(), std::fs::read(path)?);
+    } else if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            collect_files(&entry?.path(), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_extra(path: &Path, keep: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_file() || meta.file_type().is_symlink() {
+        if !keep.contains_key(path) {
+            let _ = std::fs::remove_file(path);
+        }
+    } else if meta.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            remove_extra(&entry?.path(), keep)?;
+        }
+        // Prune newly created empty directories whose descendants were all extra.
+        if !keep.keys().any(|k| k.starts_with(path)) {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+    Ok(())
 }
 
 /// The pieces that landed since the last call, each with its note and diff, waiting for one until `end`; once all have,

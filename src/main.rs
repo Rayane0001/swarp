@@ -90,6 +90,10 @@ enum HostCmd {
 #[derive(clap::Args)]
 struct WorkArgs {
     prompt: Option<String>,
+    /// Claim and land pieces from the open board as this agent (auto-builds prompts, enforces piece files,
+    /// runs checks under locks, retries once on check failure, and reverts/unclaims on failure).
+    #[arg(long)]
+    agent: Option<String>,
     /// Model id from the configuration; default: the one whose pool can spare the most before its quota resets.
     #[arg(long)]
     model: Option<String>,
@@ -214,7 +218,47 @@ fn repo() -> anyhow::Result<(Paths, Config)> {
     Ok((p, cfg))
 }
 
+fn select_candidates(cfg: &Config, host: Host, model: Option<&str>) -> anyhow::Result<Vec<usize>> {
+    let host_pool = match host {
+        Host::Claude => "claude",
+        Host::Agy => host_pool(cfg, Provider::Agy, "agy"),
+        Host::Codex => host_pool(cfg, Provider::Codex, "codex"),
+    };
+    let cache = swarp::quota::cache_dir();
+    let open = swarp::router::candidates_ranked(
+        cfg,
+        &swarp::quota::read_all(cfg),
+        host_pool,
+        swarp::state::now(),
+        cache.as_deref(),
+        dirs::home_dir().as_deref(),
+    );
+    anyhow::ensure!(
+        !open.is_empty(),
+        "no model has quota left (swarp quota shows the resets)"
+    );
+    match model {
+        Some(id) => {
+            let i = cfg
+                .models
+                .iter()
+                .position(|m| m.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown model {id}"))?;
+            // A worker started on a nearly empty pool dies mid-task and wastes everything it spent.
+            anyhow::ensure!(
+                open.contains(&i),
+                "{id} is nearly out of quota or its CLI is not installed and signed in (see swarp quota)"
+            );
+            Ok(vec![i])
+        }
+        None => Ok(open),
+    }
+}
+
 fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
+    if let Some(agent) = a.agent.clone() {
+        return work_agent(p, cfg, a, &agent);
+    }
     let prompt = match a.prompt {
         Some(s) => s,
         None => std::io::read_to_string(std::io::stdin())?,
@@ -241,37 +285,7 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
     let model = a
         .model
         .or_else(|| past.last()?["model_id"].as_str().map(String::from));
-    let host_pool = match a.host {
-        Host::Claude => "claude",
-        Host::Agy => host_pool(cfg, Provider::Agy, "agy"),
-        Host::Codex => host_pool(cfg, Provider::Codex, "codex"),
-    };
-    let open = swarp::router::candidates(
-        cfg,
-        &swarp::quota::read_all(cfg),
-        host_pool,
-        swarp::state::now(),
-    );
-    anyhow::ensure!(
-        !open.is_empty(),
-        "no model has quota left (swarp quota shows the resets)"
-    );
-    let candidates = match &model {
-        Some(id) => {
-            let i = cfg
-                .models
-                .iter()
-                .position(|m| &m.id == id)
-                .ok_or_else(|| anyhow::anyhow!("unknown model {id}"))?;
-            // A worker started on a nearly empty pool dies mid-task and wastes everything it spent.
-            anyhow::ensure!(
-                open.contains(&i),
-                "{id} is nearly out of quota or its CLI is not installed and signed in (see swarp quota)"
-            );
-            vec![i]
-        }
-        None => open,
-    };
+    let candidates = select_candidates(cfg, a.host, model.as_deref())?;
     let timeout = a.timeout.unwrap_or(cfg.worker_timeout_s);
     for (n, &i) in candidates.iter().enumerate() {
         let o = swarp::worker::call(
@@ -321,6 +335,179 @@ fn work(p: &Paths, cfg: &Config, a: WorkArgs) -> anyhow::Result<ExitCode> {
         });
     }
     unreachable!("the last candidate always returns")
+}
+
+/// Condenses a worker's final reply into a brief board note (at most 8 lines / 600 chars).
+fn worker_note(answer: Option<&str>, piece: &str) -> String {
+    let Some(text) = answer.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format!("{piece} done");
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(8)..].join("\n");
+    if tail.len() <= 600 {
+        tail
+    } else {
+        let mut end = 600;
+        while !tail.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &tail[..end])
+    }
+}
+
+/// Runs a headless external worker directly against `.swarp/board.json`: claims ready pieces, restricts writes
+/// to each piece's `files:`, verifies via `piece.check` under its lock, retries once via `--resume` on check
+/// failure (when supported), and rolls back + unclaims on failure so no piece stalls.
+fn work_agent(p: &Paths, cfg: &Config, a: WorkArgs, agent: &str) -> anyhow::Result<ExitCode> {
+    anyhow::ensure!(
+        a.resume.is_none(),
+        "--agent manages its own sessions and cannot be combined with --resume"
+    );
+    let candidates = select_candidates(cfg, a.host, a.model.as_deref())?;
+    let timeout = a.timeout.unwrap_or(cfg.worker_timeout_s);
+    let retry_timeout = (timeout / 2).clamp(60, 300);
+    let mut landed_count = 0usize;
+
+    loop {
+        let wait_end = std::time::Instant::now() + std::time::Duration::from_secs(timeout.min(300));
+        let Some(claimed) = swarp::board::claim_worker(p, agent, wait_end)? else {
+            println!("{agent}: {landed_count} piece(s) landed");
+            return Ok(ExitCode::SUCCESS);
+        };
+        let scope = (!claimed.files.is_empty()).then_some(claimed.files.as_slice());
+        let snap = scope
+            .map(|files| swarp::board::Snapshot::capture(&p.repo, files))
+            .transpose()?;
+
+        let mut picked = None;
+        for (n, &i) in candidates.iter().enumerate() {
+            let keep = cfg.models[i].provider == Provider::Agy;
+            let o = swarp::worker::call_with_scope(
+                cfg,
+                p,
+                i,
+                a.effort,
+                &claimed.prompt,
+                None,
+                keep,
+                timeout,
+                scope,
+            );
+            if o.parsed.limit_hit && n + 1 < candidates.len() {
+                if let Some(sid) = o.kept.as_deref() {
+                    swarp::worker::forget(cfg, p, sid);
+                }
+                eprintln!(
+                    "{} is out of quota, trying the next model",
+                    cfg.models[i].id
+                );
+                continue;
+            }
+            picked = Some((i, o));
+            break;
+        }
+
+        let (model_idx, outcome) = picked.expect("candidates is non-empty");
+        let model_label = outcome
+            .parsed
+            .resolved_model
+            .clone()
+            .unwrap_or_else(|| cfg.models[model_idx].id.clone());
+        let mut kept_sid = outcome.kept.clone();
+        let mut err_reason = outcome.failed.clone();
+
+        if err_reason.is_none() {
+            let note = worker_note(outcome.parsed.answer.as_deref(), &claimed.name);
+            let land_end = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            match swarp::board::land_direct(p, agent, &note, claimed.slot, land_end) {
+                Ok(secs) => {
+                    if let Some(sid) = kept_sid.take() {
+                        swarp::worker::forget(cfg, p, &sid);
+                    }
+                    println!(
+                        "landed {} by {agent} ({model_label}, {secs} s)",
+                        claimed.name
+                    );
+                    landed_count += 1;
+                    continue;
+                }
+                Err(first_err) => {
+                    if let Some(sid) = kept_sid.take() {
+                        let fix_prompt = format!(
+                            "Your piece's check failed:\n{first_err}\n\n\
+                             Fix ONLY your piece's files ({}) and reply with a concise 2-4 line summary.",
+                            claimed.files.join(" ")
+                        );
+                        let retry = swarp::worker::call_with_scope(
+                            cfg,
+                            p,
+                            model_idx,
+                            a.effort,
+                            &fix_prompt,
+                            Some(&sid),
+                            false,
+                            retry_timeout,
+                            scope,
+                        );
+                        swarp::worker::forget(cfg, p, &sid);
+                        if retry.failed.is_none() {
+                            let retry_note = worker_note(
+                                retry
+                                    .parsed
+                                    .answer
+                                    .as_deref()
+                                    .or(outcome.parsed.answer.as_deref()),
+                                &claimed.name,
+                            );
+                            let land_end2 =
+                                std::time::Instant::now() + std::time::Duration::from_secs(300);
+                            match swarp::board::land_direct(
+                                p,
+                                agent,
+                                &retry_note,
+                                claimed.slot,
+                                land_end2,
+                            ) {
+                                Ok(secs) => {
+                                    println!(
+                                        "landed {} by {agent} ({model_label}, {secs} s, after 1 fix)",
+                                        claimed.name
+                                    );
+                                    landed_count += 1;
+                                    continue;
+                                }
+                                Err(second_err) => {
+                                    err_reason = Some(format!("{second_err:#}"));
+                                }
+                            }
+                        } else {
+                            err_reason = retry.failed;
+                        }
+                    } else {
+                        err_reason = Some(format!("{first_err:#}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(sid) = kept_sid.take() {
+            swarp::worker::forget(cfg, p, &sid);
+        }
+        if let Some(s) = snap {
+            let _ = s.restore();
+        }
+        let _ = swarp::board::unclaim(p, agent);
+        eprintln!(
+            "failed {} by {agent} ({model_label}): {}; reverted piece files and returned it to the queue",
+            claimed.name,
+            err_reason.unwrap_or_else(|| "unknown error".into())
+        );
+        return Ok(ExitCode::FAILURE);
+    }
 }
 
 /// The pool of the first configured model of `provider`, the coordinator's own when it runs on that provider.

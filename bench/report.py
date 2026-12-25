@@ -5,8 +5,8 @@ import random, statistics
 
 START, END = "<!-- bench report -->", "<!-- /bench report -->"
 # `fork` was an abandoned mode that favoured quota, `fork-speed` the skill before `swarp next`, `queue` the
-# non-coding coordinator experiment, and `v2` the coding coordinator + warm forks + serialized checks skill.
-MODES = {"v2": "swarp"}
+# non-coding coordinator experiment, `v2` warm forks + serialized checks, and `v3` lean helpers + board external workers.
+MODES = {"v3": "swarp"}
 SOLO = "tuned"
 
 
@@ -97,7 +97,7 @@ def global_table(rs, draws=2000):
 def report(rs, readme):
     """Prints every summary, ending with the global table, which replaces what README.md holds between its markers."""
     print("all tasks\n" + table(rs))
-    for ours in ("swarp", "fork", "fork-medium", "fork-speed", "queue", "v2"):
+    for ours in ("swarp", "fork", "fork-medium", "fork-speed", "queue", "v2", "v3"):
         if any(r["arm"] == ours for r in rs):
             print("\n" + compare(rs, ours))
     for name in sorted({r["task"] for r in rs}):

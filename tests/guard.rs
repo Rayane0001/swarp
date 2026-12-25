@@ -134,3 +134,50 @@ fn formats_round_trip() {
     );
     assert!(agy_denies(&out));
 }
+
+#[test]
+fn piece_scope_restricts_writes_but_allows_reads_and_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_repo = tmp.path().join("real");
+    std::fs::create_dir_all(real_repo.join("src/lib/fr")).unwrap();
+    std::fs::create_dir_all(real_repo.join("src/lib/fr2")).unwrap();
+    let link_repo = tmp.path().join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+
+    let scope = guard::Scope {
+        repo_root: real_repo.clone(),
+        allowed_files: vec!["src/a.ts".into(), "src/lib/fr".into()],
+    };
+    let check = |tool: &str, path: &str| {
+        guard::decide_with_scope(
+            &Call {
+                tool: tool.into(),
+                command: None,
+                paths: vec![path.into()],
+            },
+            Some(&scope),
+        )
+    };
+    assert_eq!(check("edit_file", "src/a.ts"), Verdict::Allow);
+    assert_eq!(check("write_file", "src/lib/fr/new.ts"), Verdict::Allow);
+    #[cfg(unix)]
+    assert_eq!(
+        check(
+            "write_file",
+            &link_repo.join("src/lib/fr/new.ts").to_string_lossy()
+        ),
+        Verdict::Allow,
+        "symlinked repo root must match canonical root"
+    );
+    // Sibling prefix (`fr2` vs `fr`), other repo files, and paths outside repo are denied for writes.
+    assert!(matches!(
+        check("write_file", "src/lib/fr2/x.ts"),
+        Verdict::Deny(_)
+    ));
+    assert!(matches!(check("Edit", "src/b.ts"), Verdict::Deny(_)));
+    assert!(matches!(check("Write", "../outside.txt"), Verdict::Deny(_)));
+    // Reads outside piece files remain allowed.
+    assert_eq!(check("read_file", "src/b.ts"), Verdict::Allow);
+    assert_eq!(check("Read", "AGENTS.md"), Verdict::Allow);
+}

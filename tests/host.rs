@@ -25,7 +25,7 @@ fn install_claude_chains_statusline() {
     );
     host::install(h, |b| b == "claude").unwrap();
     let skill = std::fs::read_to_string(h.join(".claude/skills/swarp/SKILL.md")).unwrap();
-    assert!(skill.contains("name: swarp") && skill.contains("subagent_type: fork"));
+    assert!(skill.contains("name: swarp") && skill.contains("general-purpose"));
     let after = std::fs::read_to_string(h.join(".claude/settings.json")).unwrap();
     host::install(h, |b| b == "claude").unwrap();
     assert_eq!(

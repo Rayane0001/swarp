@@ -2,7 +2,7 @@
 use serde_json::{Value, json};
 use std::io::Read;
 
-use super::{Call, Verdict, decide};
+use super::{Call, Scope, Verdict, decide_with_scope};
 use crate::host::Host;
 
 fn parse_claude(val: &Value) -> Result<Call, String> {
@@ -111,7 +111,8 @@ fn evaluate_stdin(format: Host) -> Result<Verdict, String> {
             return Err("codex workers run in codex's sandbox, not under this guard".into());
         }
     };
-    Ok(decide(&call))
+    let scope = Scope::from_env();
+    Ok(decide_with_scope(&call, scope.as_ref()))
 }
 
 /// Reads a PreToolUse payload from stdin, writes host-formatted denial JSON if denied, and returns the exit code.

@@ -548,6 +548,28 @@ pub fn record_run(dir: &Path, key: &str, ok: bool, seconds: f64) {
     });
 }
 
+/// Observed `(total_runs, ok_runs, median_seconds)` per model key from `dir/model-record.json`.
+pub fn load_record_stats(dir: &Path) -> HashMap<String, (usize, usize, u64)> {
+    let Ok(raw) = std::fs::read_to_string(dir.join("model-record.json")) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, Vec<(bool, u64)>>>(&raw) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, runs)| {
+            if runs.is_empty() {
+                return None;
+            }
+            let n = runs.len();
+            let ok = runs.iter().filter(|(o, _)| *o).count();
+            let mut secs: Vec<u64> = runs.iter().map(|(_, s)| *s).collect();
+            secs.sort_unstable();
+            Some((k, (n, ok, secs[n / 2])))
+        })
+        .collect()
+}
+
 /// Summary of recent runs recorded for `key` in `dir/model-record.json`, e.g. `3 runs (100% ok), median 98 s`.
 pub fn format_record(dir: &Path, key: &str) -> Option<String> {
     let map: HashMap<String, Vec<(bool, u64)>> =

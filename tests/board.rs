@@ -301,3 +301,66 @@ Wait on a.
         "check failure must show landed dependency notes: {err}"
     );
 }
+
+#[test]
+fn worker_claim_land_unclaim_and_snapshot_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    std::fs::write(p.repo.join("keep.txt"), "untouched\n").unwrap();
+    std::fs::write(p.repo.join("a.txt"), "orig\n").unwrap();
+    let plan = "\
+PIECE a
+files: a.txt sub
+for: agy1
+lines: 30
+check: grep ok a.txt
+Do a.
+";
+    board::plan(&p, plan).unwrap();
+    let claimed = board::claim_worker(&p, "agy1", Instant::now())
+        .unwrap()
+        .expect("agy1 claims a");
+    assert_eq!(claimed.name, "a");
+    assert_eq!(claimed.files, ["a.txt", "sub"]);
+    assert!(
+        claimed.prompt.contains("Add the page, word for word") && claimed.prompt.contains("Do a.")
+    );
+
+    // Capture snapshot, mutate piece files + create new dir/file + touch unrelated sibling.
+    let snap = board::Snapshot::capture(&p.repo, &claimed.files).unwrap();
+    std::fs::write(p.repo.join("a.txt"), "bad\n").unwrap();
+    std::fs::create_dir_all(p.repo.join("sub/nested")).unwrap();
+    std::fs::write(p.repo.join("sub/nested/extra.txt"), "temp\n").unwrap();
+    std::fs::write(p.repo.join("keep.txt"), "sibling\n").unwrap();
+    assert!(board::land_direct(&p, "agy1", "bad", claimed.slot, Instant::now()).is_err());
+
+    // Rollback + unclaim restores ONLY piece files and frees piece for any other agent.
+    snap.restore().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(p.repo.join("a.txt")).unwrap(),
+        "orig\n"
+    );
+    assert!(
+        !p.repo.join("sub").exists(),
+        "newly created dir must be pruned"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.repo.join("keep.txt")).unwrap(),
+        "sibling\n",
+        "sibling file outside piece must stay untouched"
+    );
+    assert_eq!(board::unclaim(&p, "agy1").unwrap().as_deref(), Some("a"));
+
+    // Another agent can now claim `a` even though it originally had `for: agy1`.
+    let other = board::claim_worker(&p, "h1", Instant::now())
+        .unwrap()
+        .expect("h1 claims unclaimed a");
+    assert_eq!(other.name, "a");
+    std::fs::write(p.repo.join("a.txt"), "ok\n").unwrap();
+    board::land_direct(&p, "h1", "fixed", other.slot, Instant::now()).unwrap();
+    assert!(
+        board::claim_worker(&p, "h1", Instant::now())
+            .unwrap()
+            .is_none()
+    );
+}
