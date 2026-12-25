@@ -56,9 +56,19 @@ enum Cmd {
         /// What the piece made that another can use; runs the piece's check.
         #[arg(long, value_name = "NOTE")]
         done: Option<String>,
+        /// Omit repeating the full user request on first claim (for warm forks that already have it).
+        #[arg(long)]
+        fork: bool,
+        /// Keep waiting for future waves even when no unclaimed piece remains for this agent.
+        #[arg(long)]
+        wait: bool,
     },
-    /// Print the note and diff of each piece that landed since the last call, waiting for one.
-    Landed,
+    /// Print the note and diff of each piece that landed since the last call, waiting for one unless `--now`.
+    Landed {
+        /// Return immediately with what has landed so far and current board status.
+        #[arg(long)]
+        now: bool,
+    },
     /// Let the helpers end, once every piece has landed.
     Close,
     /// Does nothing: a hook of earlier versions, which a session opened before the update still runs at every step.
@@ -161,12 +171,33 @@ fn main() -> ExitCode {
             swarp::board::start(p, request, over)
         }),
         Cmd::Plan => board(|p| swarp::board::plan(p, &std::io::read_to_string(std::io::stdin())?)),
-        Cmd::Next { agent, done } => {
-            board(|p| swarp::board::next(p, &agent, done.as_deref(), board_end()))
-        }
+        Cmd::Next {
+            agent,
+            done,
+            fork,
+            wait,
+        } => board(|p| {
+            swarp::board::next_with(
+                p,
+                &agent,
+                swarp::board::NextOpts {
+                    done: done.as_deref(),
+                    fork,
+                    wait,
+                },
+                board_end(),
+            )
+        }),
         Cmd::Close => board(swarp::board::close),
         Cmd::Memory => Ok(ExitCode::SUCCESS),
-        Cmd::Landed => board(|p| swarp::board::landed(p, board_end())),
+        Cmd::Landed { now } => board(|p| {
+            let end = if now {
+                std::time::Instant::now()
+            } else {
+                board_end()
+            };
+            swarp::board::landed(p, end)
+        }),
         Cmd::Host {
             cmd: HostCmd::Install,
         } => host_install(),

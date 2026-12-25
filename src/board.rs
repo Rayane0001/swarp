@@ -34,6 +34,9 @@ struct Piece {
     waits: Vec<String>,
     /// The only agents that may write it; anyone when empty.
     agents: Vec<String>,
+    /// Optional lock name (e.g. `pw`, `cargo`) serializing heavy checks across agents.
+    #[serde(default)]
+    lock: String,
     lines: u32,
     check: String,
     text: String,
@@ -106,6 +109,13 @@ impl Board {
 
     fn all_landed(&self) -> bool {
         !self.pieces.is_empty() && self.pieces.iter().all(|p| p.note.is_some())
+    }
+
+    /// True while at least one unclaimed piece exists that `agent` is allowed to write.
+    fn has_unclaimed_for(&self, agent: &str) -> bool {
+        self.pieces.iter().any(|p| {
+            p.holder.is_none() && (p.agents.is_empty() || p.agents.iter().any(|a| a == agent))
+        })
     }
 
     /// Adds the pieces of `plan`, or puts back in the queue those it names again, then says how parallel the whole is.
@@ -231,6 +241,19 @@ fn parse(plan: &str) -> Result<(String, Vec<Piece>)> {
                 }
                 Some(("for", v)) => {
                     p.agents = words(v);
+                    continue;
+                }
+                Some(("lock", v)) => {
+                    let name = v.trim();
+                    ensure!(
+                        name.is_empty()
+                            || name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                        "{}: lock name must be alphanumeric, '-' or '_'",
+                        p.name
+                    );
+                    p.lock = name.into();
                     continue;
                 }
                 Some(("lines", v)) => {
@@ -385,18 +408,47 @@ pub fn close(p: &Paths) -> Result<String> {
     })
 }
 
+/// Options for [`next`].
+#[derive(Default, Clone, Copy)]
+pub struct NextOpts<'a> {
+    pub done: Option<&'a str>,
+    /// Omit repeating the full user request on first claim (for warm forks that already have it).
+    pub fork: bool,
+    /// Keep polling until `end` or `swarp close` even when no unclaimed piece remains for this agent.
+    pub wait: bool,
+}
+
 /// Lands the piece `agent` holds when `done` says what it made, then claims its next one, waiting for it until `end`.
 pub fn next(p: &Paths, agent: &str, done: Option<&str>, end: Instant) -> Result<String> {
+    next_with(
+        p,
+        agent,
+        NextOpts {
+            done,
+            fork: false,
+            wait: false,
+        },
+        end,
+    )
+}
+
+/// Lands the piece `agent` holds when `opts.done` says what it made, then claims its next one.
+/// Exits immediately once pieces exist and no unclaimed piece remains that `agent` may write (unless `opts.wait`).
+pub fn next_with(p: &Paths, agent: &str, opts: NextOpts<'_>, end: Instant) -> Result<String> {
     let (mut out, slot, planned) = with(p, |b| {
         let come = b.agents.iter().position(|a| a == agent);
         let mut out = String::new();
         if come.is_none() {
             b.agents.push(agent.into());
-            out = format!(
-                "{}\n# The user's messages\n{}\n",
-                HELPER.replace("NAME", agent),
-                b.request
-            );
+            out = if opts.fork {
+                format!("{}\n", HELPER.replace("NAME", agent))
+            } else {
+                format!(
+                    "{}\n# The user's messages\n{}\n",
+                    HELPER.replace("NAME", agent),
+                    b.request
+                )
+            };
         }
         let slot = come.unwrap_or(b.agents.len() - 1) + 1;
         Ok((out, slot, !b.pieces.is_empty()))
@@ -407,16 +459,24 @@ pub fn next(p: &Paths, agent: &str, done: Option<&str>, end: Instant) -> Result<
         );
         return Ok(out);
     }
-    if let Some(note) = done {
+    if let Some(note) = opts.done {
         land(p, agent, note, slot, end)?;
     }
     let found = poll(p, end, |b| {
         let mine = b.pieces.iter().position(|q| q.held_by(agent));
         let Some(i) = mine.or_else(|| b.next(agent)) else {
-            // More pieces may come while the coordinator plans and judges, but not for ever.
-            return Ok((b.closed || b.all_landed() && Instant::now() >= end).then(|| {
-                "Every piece has landed: end now, with one line on what is left undone, if anything.\n".into()
-            }));
+            if b.closed || (b.all_landed() && (!opts.wait || Instant::now() >= end)) {
+                return Ok(Some(
+                    "Every piece has landed: end now, with one line on what is left undone, if anything.\n"
+                        .into(),
+                ));
+            }
+            if !opts.wait && !b.pieces.is_empty() && !b.has_unclaimed_for(agent) {
+                return Ok(Some(format!(
+                    "No more pieces for {agent}: end now, with one line on what is left undone, if anything.\n"
+                )));
+            }
+            return Ok(None);
         };
         if mine.is_none() {
             b.pieces[i].holder = Some(agent.into());
@@ -435,7 +495,7 @@ fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result
         held.with_context(|| format!("{agent} holds no piece: run `swarp next {agent}`"))
     };
     // Its check needs what it was written against.
-    let (check, wait_notes) = poll(p, end, |b| {
+    let (check, lock_name, wait_notes) = poll(p, end, |b| {
         let q = &b.pieces[mine(b)?];
         if !b.landed(q) {
             return Ok(None);
@@ -449,9 +509,17 @@ fn land(p: &Paths, agent: &str, note: &str, slot: usize, end: Instant) -> Result
                 Some(format!("## {}, landed\n{n}", w.name))
             })
             .collect();
-        Ok(Some((q.check.clone(), notes.join("\n"))))
+        Ok(Some((q.check.clone(), q.lock.clone(), notes.join("\n"))))
     })?
     .context("a piece this one waits on has not landed yet: run the same command again")?;
+    // Serialize heavy checks that share a named lock (e.g. `lock: pw`) without blocking parallel coding.
+    let _check_lock = if !lock_name.is_empty() {
+        let f = std::fs::File::create(p.dir.join(format!("check-{lock_name}.lock")))?;
+        f.lock()?;
+        Some(f)
+    } else {
+        None
+    };
     // A check that ends in `| tail` still fails with what it pipes.
     let out = Command::new("bash")
         .args(["-o", "pipefail", "-c", &format!("exec 2>&1\n{check}")])

@@ -189,12 +189,68 @@ fn a_piece_kept_for_an_agent_goes_to_no_other() {
     let plan = "PIECE hard\nfiles: a\nfor: strong other\nlines: 40\ncheck: true\nPIECE easy\nfiles: b\nlines: 120\ncheck: true\n";
     board::plan(&p, plan).unwrap();
     assert!(next(&p, "light", None).contains("Your piece: easy"));
-    assert!(next(&p, "light", Some("b")).contains("Nothing to write yet"));
+    // Once no unclaimed piece remains that `light` may write, it exits immediately instead of idling.
+    assert!(next(&p, "light", Some("b")).contains("No more pieces for light: end now"));
     // Even when an open piece has more lines, a specialist claims its reserved piece first.
     let tmp2 = tempfile::tempdir().unwrap();
     let p2 = open(tmp2.path());
     board::plan(&p2, plan).unwrap();
     assert!(next(&p2, "strong", None).contains("Your piece: hard"));
+}
+
+#[test]
+fn fork_flag_omits_request_lock_serializes_checks_and_landed_now_does_not_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = open(tmp.path());
+    let plan = "\
+PIECE a
+files: a.txt
+lock: pw
+lines: 20
+check: echo a >> lock.log
+PIECE b
+files: b.txt
+lock: pw
+lines: 20
+check: echo b >> lock.log
+";
+    board::plan(&p, plan).unwrap();
+    let a = board::next_with(
+        &p,
+        "coord",
+        board::NextOpts {
+            done: None,
+            fork: true,
+            wait: false,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(a.contains("Your piece: a") && !a.contains("Add the page, word for word"));
+    assert!(next(&p, "h1", None).contains("Your piece: b"));
+    // Neither piece has landed yet: `landed` with `Instant::now()` returns status immediately.
+    let status = board::landed(&p, Instant::now()).unwrap();
+    assert!(status.contains("0 of 2 pieces landed; coord a") && status.contains("h1 b"));
+    // Invalid lock names (e.g. path traversal) are refused by plan.
+    let bad = board::plan(&p, "PIECE c\nfiles: c\nlock: ../x\ncheck: true\n")
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("lock name"));
+    std::fs::write(p.repo.join("a.txt"), "1\n").unwrap();
+    let done = board::next_with(
+        &p,
+        "coord",
+        board::NextOpts {
+            done: Some("done a"),
+            fork: true,
+            wait: false,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    // `b` is already held by `h1`, so `coord` exits immediately instead of waiting for `b`.
+    assert!(done.contains("No more pieces for coord: end now"), "{done}");
+    assert!(p.dir.join("check-pw.lock").exists());
 }
 
 #[test]
