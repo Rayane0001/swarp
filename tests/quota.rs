@@ -311,3 +311,42 @@ fn parse_family_version_handles_versions_and_ignores_codenames() {
     assert_eq!(quota::claude_alias_from_id("claude-opus-5-6"), Some("opus"));
     assert_eq!(quota::claude_alias_from_id("claude-opus"), None);
 }
+
+#[test]
+fn stale_claude_cache_never_overwrites_fresh_statusline() {
+    let xdg = tempfile::tempdir().unwrap();
+    let dir = xdg.path().join("swarp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = swarp::state::now();
+    // Stale (> 6 h old) cached reading with higher used_percentage on the same reset timestamp.
+    let stale = serde_json::json!({
+        "at": now - 10 * 3600,
+        "rate_limits": {
+            "five_hour": {"used_percentage": 90, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": 48, "resets_at": now + 86400}
+        }
+    });
+    std::fs::write(dir.join("claude-usage.json"), stale.to_string()).unwrap();
+    let fresh = serde_json::json!({
+        "rate_limits": {
+            "five_hour": {"used_percentage": 51, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": 22, "resets_at": now + 86400}
+        }
+    });
+    let mut c = Command::new(common::bin())
+        .arg("statusline")
+        .env("XDG_CACHE_HOME", xdg.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(fresh.to_string().as_bytes())
+        .unwrap();
+    assert!(c.wait_with_output().unwrap().status.success());
+    let ws = quota::read_claude(&dir, swarp::state::now());
+    assert!((win(&ws, "5h").left.unwrap() - 0.49).abs() < 1e-6);
+    assert!((win(&ws, "7d").left.unwrap() - 0.78).abs() < 1e-6);
+}

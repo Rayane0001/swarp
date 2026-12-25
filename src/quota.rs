@@ -220,15 +220,21 @@ pub fn record_claude_statusline(raw: &[u8]) {
     if rate_limits.is_null() {
         return;
     }
+    let now = crate::state::now();
     let cached = std::fs::read_to_string(dir.join("claude-usage.json"))
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|c| {
+            c["at"]
+                .as_i64()
+                .is_some_and(|at| now.saturating_sub(at) <= CLAUDE_TTL_S)
+        });
     let rate_limits = &no_older(
         cached.as_ref().map_or(&Value::Null, |c| &c["rate_limits"]),
         rate_limits,
     );
     let payload = serde_json::json!({
-        "at": crate::state::now(),
+        "at": now,
         "rate_limits": rate_limits,
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
