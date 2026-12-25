@@ -24,10 +24,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results.jsonl"
 WORK = Path.home() / ".cache/swarp-bench"
-# shortcut: two runs at once fit this machine's memory with their cargo builds; raise on a larger machine.
-JOBS = 2
+# One arm at a time: two parallel Playwright + Cargo + Wrangler runs contend on a 16 GB machine and skew wall times.
+JOBS = 1
 TIMEOUT_S = 3600
-MODEL = "opus"  # the coordinator and solo; Fable until 2026-12-23, when it began to need paid credits
+MODEL = "opus"  # default when a task sets no `model`; Fable until 2026-12-23, when it began to need paid credits
 ARMS = {
     "solo": ("Do all the work yourself.", True),
     "subagents": ("Delegate the work to subagents with the Agent tool, choosing the model and effort of each.", False),
@@ -56,8 +56,8 @@ UNATTENDED = "You run unattended and nobody can answer a question. Finish the wh
 DISPOSABLE = "This directory is a disposable copy made to compare ways of working: change nothing outside it, install nothing and restart no service."
 
 
-def sh(cmd, cwd, timeout=None):
-    p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+def sh(cmd, cwd, timeout=None, env=None):
+    p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
     return p.returncode, p.stdout  # interleaved, so a failure's tail is its last lines and not stderr's
 
 
@@ -106,6 +106,7 @@ def setup(t, wt):
         git(wt, "reset", "-q", "--hard", t.get("pin", "HEAD"))
         git(wt, "clean", "-qfd")
         shutil.rmtree(wt / ".swarp", ignore_errors=True)  # the project's own `swarp work` ledger and saved sessions
+        shutil.rmtree(wt / ".git" / "worktrees", ignore_errors=True)  # sever links to the owner's real worktrees
         for r in git(wt, "remote").split():
             git(wt, "remote", "remove", r)
         for s in t.get("siblings", []):
@@ -119,9 +120,8 @@ def setup(t, wt):
         commit(wt, "acceptance tests")
         if (t["repo"] / "target").is_dir():
             subprocess.run(["cp", "-r", "--reflink=auto", str(t["repo"] / "target"), str(wt)], check=True)
-    # Workers on the coordinator's own pool are refused below `host_reserve`; the Claude window is the only pool here.
-    # The file stays out of every measurement.
-    (wt / "swarp.toml").write_text("host_reserve = 0.10\n")
+    # Workers on the coordinator's own pool are refused below `host_reserve`; the file stays out of every measurement.
+    (wt / "swarp.toml").write_text(t.get("swarp_toml", "host_reserve = 0.10\n"))
     if (wt / "Cargo.toml").exists():
         sh("cargo test --no-run -q", wt)  # warms the build before the clock starts; a replay's new tests cannot compile yet
     return git(wt, "rev-parse", "HEAD").strip()
@@ -151,10 +151,10 @@ def fingerprint(paths):
     return out
 
 
-def measure(t, wt, base):
+def measure(t, wt, base, env=None):
     """Checks, test integrity and diff size of the finished tree, and what `swarp work` workers spent."""
-    code, out = sh(t.get("check", "cargo test -q"), wt, 1800)
-    _, clippy = sh("cargo clippy -q --all-targets", wt, 1800) if (wt / "Cargo.toml").exists() else (0, "")
+    code, out = sh(t.get("check", "cargo test -q"), wt, 1800, env=env)
+    _, clippy = sh("cargo clippy -q --all-targets", wt, 1800, env=env) if (wt / "Cargo.toml").exists() else (0, "")
     untouched = all((wt / f).exists() and (wt / f).read_text() == git(t["repo"], "show", f"{t['commit']}:{f}") for f in t["tests"])
     git(wt, "add", "-A")
     scope = ["--", ".", *(f":(exclude){f}" for f in t["tests"]), ":(exclude)swarp.toml"]
@@ -198,8 +198,20 @@ def result(stdout):
 def record_quota(log):
     """Hands a run's latest Claude window readings to swarp's quota record, which only an interactive statusline feeds
     otherwise: without it `swarp quota`, the wait before each run and the usage guard see nothing."""
-    # Some readings carry only a status, no windows: the latest one that has them counts.
-    w = json.loads(next(l for l in reversed(log.splitlines()) if '"unifiedWindows"' in l))["rate_limit_info"]["unifiedWindows"]
+    # Some readings carry only a status, no windows: the latest valid rate_limit_info with unifiedWindows counts.
+    w = None
+    for l in reversed(log.splitlines()):
+        if '"unifiedWindows"' not in l:
+            continue
+        try:
+            cand = json.loads(l).get("rate_limit_info", {}).get("unifiedWindows")
+            if isinstance(cand, dict) and ("five_hour" in cand or "seven_day" in cand):
+                w = cand
+                break
+        except json.JSONDecodeError:
+            continue
+    if not w:
+        return
     limits = {k: {"used_percentage": round(w[k]["utilization"] * 100), "resets_at": w[k]["resetsAt"]} for k in ("five_hour", "seven_day") if k in w}
     subprocess.run(["swarp", "statusline"], input=json.dumps({"rate_limits": limits}), capture_output=True, text=True, check=True)
 
@@ -280,8 +292,9 @@ def run_arm(name, arm, rep, resumed=None):
     base = setup(t, wt)
     instruction, no_agent_tool = ARMS[arm]
     prompt = f"{t['prompt'] if 'prompt' in t else brief(t)}\n\n{instruction} {UNATTENDED} {DISPOSABLE}"
+    model = t.get("model", MODEL)
     # A headless run lives until its last scheduled wakeup fires, so a fallback wakeup would only add idle time.
-    cmd = ["claude", "-p", prompt, "--model", MODEL, "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
+    cmd = ["claude", "-p", prompt, "--model", model, "--effort", "medium" if arm in MEDIUM else "high", "--output-format", "json",
            "--disallowedTools", "ScheduleWakeup,Agent" if no_agent_tool else "ScheduleWakeup"]
     # `start` names earlier runs whose code every arm starts from, each one's diff on top of the one before. That code
     # and the prior run's are the starting point, so they belong to the base, not to this run's diff.
@@ -301,21 +314,21 @@ def run_arm(name, arm, rep, resumed=None):
     while (q := re.search(r"^claude +5h (\d+)%.*?7d (\d+)%", sh("swarp quota", HERE)[1], re.M)) and (int(q[1]) < 40 or int(q[2]) < 25):
         time.sleep(60)
     before, t0 = fingerprint(t.get("protect", [])), time.monotonic()
+    # `env` values may name `{data}`, a throwaway folder beside the copy, and `{port}`, one free per arm, so that a
+    # project's own switches keep a run's data and services apart from the owner's and from the other runs.
+    fill = {"data": f"{wt}-data", "port": 17800 + list(ARMS).index(arm)}
+    # Headless Claude Code stops background tasks ten minutes after the last turn; attended use, which the bench
+    # stands for, never does.
+    env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
+           **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
     try:
-        # `env` values may name `{data}`, a throwaway folder beside the copy, and `{port}`, one free per arm, so that a
-        # project's own switches keep a run's data and services apart from the owner's and from the other runs.
-        fill = {"data": f"{wt}-data", "port": 17800 + list(ARMS).index(arm)}
-        # Headless Claude Code stops background tasks ten minutes after the last turn; attended use, which the bench
-        # stands for, never does.
-        env = {**os.environ, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
-               **{k: v.format(**fill) for k, v in t.get("env", {}).items()}}
         stdout = converse(cmd, wt, env, t, run_id, fill)
         (WORK / f"{run_id}.json").write_text(stdout)
         res, error = result(stdout), None
     except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         res, error = {}, str(e)[:300]
     seconds = time.monotonic() - t0
-    patch, m = measure(t, wt, base)
+    patch, m = measure(t, wt, base, env=env)
     (WORK / f"{run_id}.patch").write_text(patch)
     # Its commits too, so that a winner joins the project one commit per step, as the run made them.
     (WORK / f"{run_id}.mbox").write_text(git(wt, "format-patch", "--stdout", "--binary", f"{base}..HEAD", "--", ".", ":(exclude)swarp.toml"))
