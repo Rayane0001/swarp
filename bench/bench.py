@@ -43,6 +43,7 @@ ARMS = {
     "v3": ("Use swarp.", False),
     "v4": ("Use swarp.", False),
     "v5": ("Use swarp.", False),
+    "v6": ("Use swarp.", False),
     # One agent alone with the goals and working rules swarp gives its coordinator and workers, so that swarp's gain is
     # measured beyond what the same prompt alone achieves.
     "tuned": ("Do all the work yourself, in the least time, with the best code quality, which means the fewest lines that "
@@ -55,7 +56,7 @@ ARMS["tuned-medium"], ARMS["fork-medium"] = ARMS["tuned"], ARMS["fork"]
 # tell what medium effort alone is worth.
 MEDIUM = {"tuned-medium", "fork-medium"}
 # The arms still in the running: the others lost clearly on every replayed task.
-CANDIDATES = ["v5", "tuned"]
+CANDIDATES = ["v6", "tuned"]
 UNATTENDED = "You run unattended and nobody can answer a question. Finish the whole task, with every worker you started finished, then commit it."
 DISPOSABLE = "This directory is a disposable copy made to compare ways of working: change nothing outside it, install nothing and restart no service."
 
