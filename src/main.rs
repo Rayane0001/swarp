@@ -23,6 +23,8 @@ struct Cli {
 enum Cmd {
     /// Run one worker in this repository on a prompt (argument or stdin) and print its answer.
     Work(WorkArgs),
+    /// Run N parallel board workers until the queue is drained, then print compact landed stats.
+    Run(RunArgs),
     /// Delete a kept conversation, or all of them.
     Forget { session: String },
     /// A total, then tokens and time spent by `swarp work` workers in this repository, per model, then its last
@@ -115,6 +117,24 @@ struct WorkArgs {
     host: Host,
 }
 
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Number of parallel external board workers to run (default 2).
+    #[arg(long, default_value_t = 2)]
+    workers: usize,
+    /// Model id from the configuration; omit to let the ranked router pick the fastest healthy external model.
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long, value_enum, default_value = "medium")]
+    effort: Effort,
+    /// Per-piece timeout in seconds (default 300).
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// The coordinator's own host, whose quota is spent last.
+    #[arg(long, value_enum, default_value = "claude")]
+    host: Host,
+}
+
 fn main() -> ExitCode {
     let res = match Cli::parse().cmd {
         Cmd::Work(a) => repo().and_then(|(p, mut cfg)| {
@@ -126,6 +146,16 @@ fn main() -> ExitCode {
                 swarp::quota::add_agy_models(&mut cfg);
             }
             work(&p, &cfg, a)
+        }),
+        Cmd::Run(a) => repo().and_then(|(p, mut cfg)| {
+            if !a
+                .model
+                .as_ref()
+                .is_some_and(|id| cfg.models.iter().any(|m| &m.id == id))
+            {
+                swarp::quota::add_agy_models(&mut cfg);
+            }
+            run_workers(&p, &cfg, a)
         }),
         Cmd::Forget { session } => repo().map(|(p, cfg)| {
             swarp::worker::forget(&cfg, &p, &session);
@@ -512,6 +542,53 @@ fn work_agent(p: &Paths, cfg: &Config, a: WorkArgs, agent: &str) -> anyhow::Resu
         );
         return Ok(ExitCode::FAILURE);
     }
+}
+
+/// Spawns `a.workers` parallel board workers (`w1..wN`), waits for all to finish draining ready pieces,
+/// and prints compact landed stats + board status in one output so the coordinator saves turns.
+fn run_workers(p: &Paths, cfg: &Config, a: RunArgs) -> anyhow::Result<ExitCode> {
+    let n = a.workers.clamp(1, 4);
+    // Validate candidate selection once upfront so bad flags fail immediately before spawning threads.
+    let _ = select_candidates(cfg, a.host, a.model.as_deref())?;
+    let any_failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for idx in 1..=n {
+            let agent = format!("w{idx}");
+            let model = a.model.clone();
+            let effort = a.effort;
+            let timeout = a.timeout;
+            let host = a.host;
+            let failed = &any_failed;
+            s.spawn(move || {
+                let args = WorkArgs {
+                    prompt: None,
+                    agent: Some(agent.clone()),
+                    model,
+                    effort,
+                    resume: None,
+                    keep: false,
+                    timeout,
+                    host,
+                };
+                match work_agent(p, cfg, args, &agent) {
+                    Ok(code) if code == ExitCode::SUCCESS => {}
+                    Ok(_) => failed.store(true, std::sync::atomic::Ordering::Relaxed),
+                    Err(e) => {
+                        eprintln!("{agent} error: {e:#}");
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(summary) = swarp::board::landed_with(p, std::time::Instant::now(), false) {
+        print!("\n{summary}");
+    }
+    Ok(if any_failed.load(std::sync::atomic::Ordering::Relaxed) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// The pool of the first configured model of `provider`, the coordinator's own when it runs on that provider.

@@ -507,3 +507,61 @@ fn work_agent_claims_lands_and_rolls_back_on_failure() {
         text(&next_out)
     );
 }
+
+#[test]
+fn run_drains_board_in_parallel_and_prints_compact_landed_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("fake_run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat > /dev/null\necho done > \"$SWARP_ALLOWED_FILES\"\necho '{\"conversation_id\":\"fake-1\",\"status\":\"SUCCESS\",\"response\":\"landed ok\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_tokens\":2}}'\n",
+    )
+    .unwrap();
+    let cfg = format!(
+        "fake_command = \"sh '{}'\"\n{}",
+        script.display(),
+        fake_model("one")
+    );
+    assert!(swarp(tmp.path(), &cfg, &["start"], &[]).status.success());
+    let mut plan_cmd = swarp_cmd(tmp.path(), &cfg, &["plan"], &[]);
+    plan_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = plan_cmd.spawn().unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"PIECE p1\nfiles: f1.txt\nlines: 5\ncheck: grep -q done f1.txt\nWrite f1.\n\
+              PIECE p2\nfiles: f2.txt\nlines: 5\ncheck: grep -q done f2.txt\nWrite f2.\n",
+        )
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let o = swarp(
+        tmp.path(),
+        &cfg,
+        &[
+            "run",
+            "--workers",
+            "2",
+            "--model",
+            "one",
+            "--effort",
+            "medium",
+        ],
+        &[],
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    assert!(
+        out.contains("f1.txt (+1 -0, 1 lines)")
+            && out.contains("f2.txt (+1 -0, 1 lines)")
+            && out.contains("2 of 2 pieces landed")
+            && !out.contains("diff --git"),
+        "swarp run must drain both pieces and emit compact landed summary: {out}"
+    );
+}
