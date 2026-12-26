@@ -63,11 +63,14 @@ enum Cmd {
         #[arg(long)]
         wait: bool,
     },
-    /// Print the note and diff of each piece that landed since the last call, waiting for one unless `--now`.
+    /// Print the note and compact file stats of each piece that landed since the last call, waiting unless `--now`.
     Landed {
         /// Return immediately with what has landed so far and current board status.
         #[arg(long)]
         now: bool,
+        /// Include full unified diffs instead of compact per-file stats and line counts.
+        #[arg(long)]
+        diff: bool,
     },
     /// Let the helpers end, once every piece has landed.
     Close,
@@ -194,13 +197,13 @@ fn main() -> ExitCode {
         }),
         Cmd::Close => board(swarp::board::close),
         Cmd::Memory => Ok(ExitCode::SUCCESS),
-        Cmd::Landed { now } => board(|p| {
+        Cmd::Landed { now, diff } => board(|p| {
             let end = if now {
                 std::time::Instant::now()
             } else {
                 board_end()
             };
-            swarp::board::landed(p, end)
+            swarp::board::landed_with(p, end, diff)
         }),
         Cmd::Host {
             cmd: HostCmd::Install,
@@ -368,9 +371,9 @@ fn work_agent(p: &Paths, cfg: &Config, a: WorkArgs, agent: &str) -> anyhow::Resu
         "--agent manages its own sessions and cannot be combined with --resume"
     );
     let candidates = select_candidates(cfg, a.host, a.model.as_deref())?;
-    // Per-piece board workers default to 360 s so a looping model rolls back fast instead of stalling a run.
-    let timeout = a.timeout.unwrap_or_else(|| cfg.worker_timeout_s.min(360));
-    let retry_timeout = (timeout / 2).clamp(60, 240);
+    // Per-piece board workers default to 300 s so a looping model rolls back fast instead of stalling a run.
+    let timeout = a.timeout.unwrap_or_else(|| cfg.worker_timeout_s.min(300));
+    let retry_timeout = (timeout / 2).clamp(60, 180);
     let mut landed_count = 0usize;
 
     loop {

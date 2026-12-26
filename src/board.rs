@@ -708,21 +708,70 @@ fn remove_extra(path: &Path, keep: &BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
     Ok(())
 }
 
-/// The pieces that landed since the last call, each with its note and diff, waiting for one until `end`; once all have,
-/// also whatever else changed since the request began.
+/// Formats a unified git diff into compact per-file `(+ins -del, N lines)` stats so the coordinator sees
+/// every touched file, change size, and current file length without dumping thousands of diff lines into context.
+fn compact_diff(repo: &Path, diff: &str) -> String {
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((_, b)) = rest.split_once(" b/") {
+                files.push((b.to_string(), 0, 0));
+            }
+        } else if let Some(last) = files.last_mut() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                last.1 += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                last.2 += 1;
+            }
+        }
+    }
+    let mut out = String::new();
+    for (file, ins, del) in files {
+        let lines = std::fs::read_to_string(repo.join(&file))
+            .map(|s| s.lines().count())
+            .ok();
+        match lines {
+            Some(n) => {
+                let _ = writeln!(out, "  {file} (+{ins} -{del}, {n} lines)");
+            }
+            None => {
+                let _ = writeln!(out, "  {file} (+{ins} -{del}, deleted)");
+            }
+        }
+    }
+    out
+}
+
+/// The pieces that landed since the last call, each with its note and full diff, waiting for one until `end`;
+/// once all have, also whatever else changed since the request began.
 pub fn landed(p: &Paths, end: Instant) -> Result<String> {
+    landed_with(p, end, true)
+}
+
+/// Like [`landed`], emitting compact per-file stats (and line counts) when `full_diff` is false.
+pub fn landed_with(p: &Paths, end: Instant, full_diff: bool) -> Result<String> {
     let news = poll(p, end, |b| {
         ensure!(!b.pieces.is_empty(), "the board has no plan");
         let mut out = String::new();
         for q in &mut b.pieces {
             if let (Some(diff), Some(by), Some(note)) = (q.diff.take(), &q.holder, &q.note) {
-                out += &format!("# {} by {by}, {} s\n{note}\n{diff}\n", q.name, q.seconds);
+                let body = if full_diff {
+                    diff
+                } else {
+                    compact_diff(&p.repo, &diff)
+                };
+                out += &format!("# {} by {by}, {} s\n{note}\n{body}\n", q.name, q.seconds);
             }
         }
         if b.all_landed() {
             let rest = unread(p, None)?;
             if !rest.is_empty() {
-                out += &format!("# Changed outside the pieces that landed\n{rest}\n");
+                let body = if full_diff {
+                    rest
+                } else {
+                    compact_diff(&p.repo, &rest)
+                };
+                out += &format!("# Changed outside the pieces that landed\n{body}\n");
             }
         } else if out.is_empty() {
             return Ok(None);
