@@ -602,8 +602,10 @@ pub fn claim_worker(p: &Paths, agent: &str, end: Instant) -> Result<Option<Claim
              - Follow the repository's instructions (AGENTS.md or CLAUDE.md if present) and every rule below.\n\
              - Edit ONLY the files listed under `files:` below (you may read any file in the repository).\n\
              - Never run git commit, stash, checkout, reset, or full repository test suites: swarp runs your piece's check automatically after you finish.\n\
-             - Deliver clean, minimal, idiomatic code matching existing patterns.\n\
-             - End your final message with 2-4 concise lines listing what you created, changed, or exported so dependent pieces can use it.\n"
+             - Make the smallest surgical change that completely satisfies your piece: preserve existing state models, types, and abstractions; do not refactor unrelated working code or invent verbose wrapper types/unions.\n\
+             - Follow the exact shared conventions, vocabulary, and helper signatures in `# Rules`; never duplicate shared helpers or entries already defined in a shared foundation file.\n\
+             - Cover every user-facing path, error message, and edge case inside your piece's files—leave no partial gaps.\n\
+             - Batch file reads in parallel, edit cleanly, and end with 2-4 concise lines listing what you changed or exported.\n"
         );
         if !b.request.trim().is_empty() {
             let _ = write!(prompt, "\n# The user's request\n{}\n", b.request.trim());
@@ -750,8 +752,21 @@ pub fn landed(p: &Paths, end: Instant) -> Result<String> {
 
 /// Like [`landed`], emitting compact per-file stats (and line counts) when `full_diff` is false.
 pub fn landed_with(p: &Paths, end: Instant, full_diff: bool) -> Result<String> {
+    landed_mode(p, end, full_diff, false)
+}
+
+/// Waits until no piece is still held by an active worker (all running workers have finished), then emits
+/// all newly landed pieces and current board status in one output—eliminating `sleep` polling.
+pub fn landed_all(p: &Paths, end: Instant, full_diff: bool) -> Result<String> {
+    landed_mode(p, end, full_diff, true)
+}
+
+fn landed_mode(p: &Paths, end: Instant, full_diff: bool, wait_all: bool) -> Result<String> {
     let news = poll(p, end, |b| {
         ensure!(!b.pieces.is_empty(), "the board has no plan");
+        if wait_all && b.pieces.iter().any(Piece::held) {
+            return Ok(None);
+        }
         let mut out = String::new();
         for q in &mut b.pieces {
             if let (Some(diff), Some(by), Some(note)) = (q.diff.take(), &q.holder, &q.note) {
@@ -773,7 +788,7 @@ pub fn landed_with(p: &Paths, end: Instant, full_diff: bool) -> Result<String> {
                 };
                 out += &format!("# Changed outside the pieces that landed\n{body}\n");
             }
-        } else if out.is_empty() {
+        } else if !wait_all && out.is_empty() {
             return Ok(None);
         }
         Ok(Some(out + &b.status()))

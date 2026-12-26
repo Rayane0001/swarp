@@ -70,6 +70,9 @@ enum Cmd {
         /// Return immediately with what has landed so far and current board status.
         #[arg(long)]
         now: bool,
+        /// Wait until no worker holds an in-progress piece, then print all newly landed stats and status.
+        #[arg(long)]
+        all: bool,
         /// Include full unified diffs instead of compact per-file stats and line counts.
         #[arg(long)]
         diff: bool,
@@ -227,13 +230,17 @@ fn main() -> ExitCode {
         }),
         Cmd::Close => board(swarp::board::close),
         Cmd::Memory => Ok(ExitCode::SUCCESS),
-        Cmd::Landed { now, diff } => board(|p| {
+        Cmd::Landed { now, all, diff } => board(|p| {
             let end = if now {
                 std::time::Instant::now()
             } else {
                 board_end()
             };
-            swarp::board::landed_with(p, end, diff)
+            if all {
+                swarp::board::landed_all(p, end, diff)
+            } else {
+                swarp::board::landed_with(p, end, diff)
+            }
         }),
         Cmd::Host {
             cmd: HostCmd::Install,
@@ -547,9 +554,13 @@ fn work_agent(p: &Paths, cfg: &Config, a: WorkArgs, agent: &str) -> anyhow::Resu
 /// Spawns `a.workers` parallel board workers (`w1..wN`), waits for all to finish draining ready pieces,
 /// and prints compact landed stats + board status in one output so the coordinator saves turns.
 fn run_workers(p: &Paths, cfg: &Config, a: RunArgs) -> anyhow::Result<ExitCode> {
-    let n = a.workers.clamp(1, 4);
     // Validate candidate selection once upfront so bad flags fail immediately before spawning threads.
-    let _ = select_candidates(cfg, a.host, a.model.as_deref())?;
+    let candidates = select_candidates(cfg, a.host, a.model.as_deref())?;
+    let mut n = a.workers.clamp(1, 4);
+    if cfg.models[candidates[0]].provider == Provider::Agy {
+        // Avoid spawning more threads than agy slots so idle threads do not claim pieces early.
+        n = n.min(swarp::worker::AGY_SLOTS);
+    }
     let any_failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         for idx in 1..=n {

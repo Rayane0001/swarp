@@ -368,3 +368,51 @@ Do a.
             .is_none()
     );
 }
+
+#[test]
+fn landed_all_waits_until_every_held_piece_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = open(dir.path());
+    let plan = "\
+PIECE a
+files: a.txt
+lines: 5
+check: true
+Do a.
+
+PIECE b
+files: b.txt
+lines: 5
+check: true
+Do b.
+";
+    board::plan(&p, plan).unwrap();
+    let ca = board::claim_worker(&p, "w1", Instant::now())
+        .unwrap()
+        .unwrap();
+    let cb = board::claim_worker(&p, "w2", Instant::now())
+        .unwrap()
+        .unwrap();
+    std::fs::write(p.repo.join("a.txt"), "one\n").unwrap();
+    board::land_direct(&p, "w1", "a done", ca.slot, Instant::now()).unwrap();
+
+    // With b still held, landed_all with an immediate deadline returns only status and preserves a's unread diff.
+    let pending = board::landed_all(&p, Instant::now(), false).unwrap();
+    assert!(
+        pending.contains("1 of 2 pieces landed") && !pending.contains("# a by"),
+        "{pending}"
+    );
+
+    // Once b lands, landed_all emits both newly landed pieces in compact format.
+    std::fs::write(p.repo.join("b.txt"), "two\n").unwrap();
+    board::land_direct(&p, "w2", "b done", cb.slot, Instant::now()).unwrap();
+    let done = board::landed_all(&p, Instant::now(), false).unwrap();
+    assert!(
+        done.contains("# a by w1")
+            && done.contains("# b by w2")
+            && done.contains("a.txt (+1 -0, 1 lines)")
+            && done.contains("b.txt (+1 -0, 1 lines)")
+            && done.contains("2 of 2 pieces landed"),
+        "{done}"
+    );
+}

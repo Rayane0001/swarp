@@ -203,7 +203,7 @@ fn launch(
 }
 
 /// Agy workers that may run at once in one repository.
-const AGY_SLOTS: usize = 2;
+pub const AGY_SLOTS: usize = 2;
 
 /// Holds one of the repository's agy worker slots until dropped, waiting for one to free up.
 fn agy_slot(p: &Paths) -> std::io::Result<std::fs::File> {

@@ -16,7 +16,7 @@ def row(task, arm, seconds, cost, model="claude-x-1", passed=True, score=8):
 
 rows = [row(t, "tuned", 100, 1.0) for t in "ab" for _ in range(2)]
 rows += [row(t, "fork", 50, 2.0, score=9) for t in "ab" for _ in range(2)]
-rows += [row("a", "v6", 25, 4.0, passed=False), row("a", "v6", 25, 4.0)]
+rows += [row("a", "v7", 25, 4.0, passed=False), row("a", "v7", 25, 4.0)]
 # Runs without a solo run of the same task and model count nowhere.
 rows += [row("a", "fork", 1, 1.0, model="claude-y-2"), row("c", "fork", 1, 1.0)]
 
@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory() as tmp:
     solo, swarp = report.global_table(rows).splitlines()[2:]
     assert solo == "| solo | 1.00 | 1.00 | 100% | 8.0 | 7.0 | 1 | 2 |", solo
     assert swarp == "| swarp | 0.25 [0.25, 0.25] | 4.00 [4.00, 4.00] | 50% | 8.0 | 7.0 | 1 | 2 |", swarp
-    slow = rows + [row("d", "tuned", 100, 1.0), row("d", "v6", 200, 2.0)]
+    slow = rows + [row("d", "tuned", 100, 1.0), row("d", "v7", 200, 2.0)]
     assert "| swarp | 0.71 [0.25, 2.00] |" in report.global_table(slow), "cases that differ must widen the range"
     assert out.getvalue().rstrip().endswith(swarp), "the report must end with the global table"
     assert readme.read_text() == f"intro\n{report.START}\n{report.global_table(rows)}\n{report.END}\noutro\n"
