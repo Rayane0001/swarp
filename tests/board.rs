@@ -80,7 +80,11 @@ fn pieces_go_by_the_heaviest_chain_and_never_share_a_file() {
     let failed = board::next(&p, "h1", Some("core()"), Instant::now()).unwrap_err();
     assert!(failed.to_string().contains("still yours"));
     std::fs::write(p.repo.join("core.txt"), "two\n").unwrap();
-    assert!(next(&p, "h1", Some("core() in core.txt")).contains("Your piece: shared"));
+    let shared = next(&p, "h1", Some("core() in core.txt"));
+    assert!(
+        shared.contains("Your piece: shared") && !shared.contains("Dates are ISO."),
+        "unchanged rules must not repeat on subsequent claims: {shared}"
+    );
     assert!(next(&p, "h1", Some("a")).contains("Nothing to write yet"));
 }
 

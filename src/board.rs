@@ -24,6 +24,9 @@ struct Board {
     pieces: Vec<Piece>,
     /// In the order they came: an agent's place is its slot.
     agents: Vec<String>,
+    /// Length of `rules` each agent has already received, so subsequent claims do not repeat unchanged rules.
+    #[serde(default)]
+    rules_seen: BTreeMap<String, usize>,
     /// The coordinator has judged everything: helpers end.
     closed: bool,
 }
@@ -483,7 +486,15 @@ pub fn next_with(p: &Paths, agent: &str, opts: NextOpts<'_>, end: Instant) -> Re
             b.pieces[i].holder = Some(agent.into());
             b.pieces[i].claimed = now();
         }
-        Ok(Some(format!("# Rules\n{}{}", b.rules, b.brief(i, slot))))
+        let seen = b.rules_seen.get(agent).copied().unwrap_or(0);
+        let rules_hdr = if !opts.fork && b.rules.len() > seen && !b.rules.trim().is_empty() {
+            b.rules_seen.insert(agent.into(), b.rules.len());
+            format!("# Rules\n{}", b.rules)
+        } else {
+            b.rules_seen.insert(agent.into(), b.rules.len());
+            String::new()
+        };
+        Ok(Some(format!("{rules_hdr}{}", b.brief(i, slot))))
     })?;
     out += &found
         .unwrap_or_else(|| format!("Nothing to write yet: run `swarp next {agent}` again.\n"));

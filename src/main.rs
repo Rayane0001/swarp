@@ -368,8 +368,9 @@ fn work_agent(p: &Paths, cfg: &Config, a: WorkArgs, agent: &str) -> anyhow::Resu
         "--agent manages its own sessions and cannot be combined with --resume"
     );
     let candidates = select_candidates(cfg, a.host, a.model.as_deref())?;
-    let timeout = a.timeout.unwrap_or(cfg.worker_timeout_s);
-    let retry_timeout = (timeout / 2).clamp(60, 300);
+    // Per-piece board workers default to 360 s so a looping model rolls back fast instead of stalling a run.
+    let timeout = a.timeout.unwrap_or_else(|| cfg.worker_timeout_s.min(360));
+    let retry_timeout = (timeout / 2).clamp(60, 240);
     let mut landed_count = 0usize;
 
     loop {

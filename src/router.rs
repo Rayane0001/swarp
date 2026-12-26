@@ -92,7 +92,9 @@ pub fn candidates_ranked(
             let older = res.is_some_and(|r| older_than(r, &resolved).is_some());
             let key = res.unwrap_or(&m.id);
             let (flaky, fast_med) = match stats.get(key) {
-                Some(&(n, passed, _)) if n >= 2 && passed * 2 < n => (true, None),
+                Some(&(n, passed, _)) if (n >= 1 && passed == 0) || (n >= 2 && passed * 2 < n) => {
+                    (true, None)
+                }
                 Some(&(n, passed, med)) if passed * 4 >= n * 3 => (false, Some(med)),
                 _ => (false, None),
             };
@@ -175,8 +177,7 @@ mod tests {
             m("fast", "fast", "ext"),
             m("fam-2-0", "fam-2-0", "host"),
         ];
-        // Record flaky (0/2), slow (2/2, 200s), fast (2/2, 40s)
-        crate::quota::record_run(dir, "flaky", false, 30.0);
+        // Record one-shot failure (0/1), slow (2/2, 200s), fast (2/2, 40s)
         crate::quota::record_run(dir, "flaky", false, 30.0);
         crate::quota::record_run(dir, "slow", true, 200.0);
         crate::quota::record_run(dir, "slow", true, 200.0);
