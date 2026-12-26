@@ -228,16 +228,20 @@ fn agy_slot(p: &Paths) -> std::io::Result<std::fs::File> {
 }
 
 fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
         return Ok(());
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, path)
 }
 
 /// Writes agy's worker agent and guard hook under `.agents/` in `repo`, kept out of git.
 pub fn setup_agy(repo: &Path, guard_bin: &Path) -> Result<()> {
+    static SETUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = SETUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let agents = repo.join(".agents").join("agents");
     std::fs::create_dir_all(&agents)
         .with_context(|| format!("cannot create {}", agents.display()))?;

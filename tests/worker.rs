@@ -136,6 +136,12 @@ fn agy_setup_names_the_guard_and_stays_out_of_git() {
         "{hooks}"
     );
     assert_eq!(common::git(&e.p.repo, &["status", "--porcelain"]), "");
+    // Concurrent setup_agy calls from parallel threads inside `swarp run` must never race on temp files.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| worker::setup_agy(&e.p.repo, Path::new("/custom/bin/hook")).unwrap());
+        }
+    });
 }
 
 /// Runs swarp in a repository with the user configuration `config` and `bin` first on PATH.
