@@ -5,7 +5,11 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 authors = ["Rayane Rousseau"]
-description = "Runs headless claude/agy coding workers in a repository, routed by subscription quota."
+description = "Multi-provider coding-agent orchestrator, sandboxing runtime, and blind-judged benchmark suite."
+readme = "README.md"
+repository = "https://github.com/Rayane0001/swarp"
+keywords = ["ai", "agents", "orchestrator", "sandbox", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "swarp"

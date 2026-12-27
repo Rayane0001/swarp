@@ -1,27 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 252" role="img" aria-label="swarp against solo: 0.75 times the time, 1.27 times the quota">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 336" role="img" aria-label="swarp benchmark comparison: same-subscription forks vs cross-subscription offloading against tuned solo">
 <style>
-text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#191919} .sub{fill:#666666} 
-@media (prefers-color-scheme:dark){text{fill:#efefef} .sub{fill:#9c9c9c} .fill-bg{fill:#0d1117}.stroke-bg{stroke:#0d1117}.fill-line{fill:#30363d}.stroke-line{stroke:#30363d}.fill-ink{fill:#efefef}.stroke-ink{stroke:#efefef}.fill-ink2{fill:#9c9c9c}.stroke-ink2{stroke:#9c9c9c}.fill-s1{fill:#338ced}.stroke-s1{stroke:#338ced}.fill-s2{fill:#e76624}.stroke-s2{stroke:#e76624}.fill-node{fill:#161b22}.stroke-node{stroke:#161b22}}
+text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#191919}
+.sub{fill:#666666}
+.inbar{fill:#ffffff;font-weight:700}
+@media (prefers-color-scheme:dark){
+  text{fill:#efefef} .sub{fill:#9c9c9c} .inbar{fill:#ffffff}
+  .fill-bg{fill:#0d1117} .stroke-line{stroke:#30363d}
+  .fill-s1{fill:#338ced} .fill-s2{fill:#e76624} .fill-ok{fill:#2ea043}
+  .stroke-ink2{stroke:#8b949e}
+}
 </style>
-<rect class="fill-bg stroke-line" width="920" height="252" rx="16" fill="#ffffff" stroke="#e4e4e4"/>
-<text x="32" y="38" font-size="17" font-weight="700">swarp against one agent alone (solo = 1.0), 5 hard requests</text>
-<line class="stroke-line" x1="230.0" y1="64" x2="230.0" y2="184" stroke="#e4e4e4"/>
-<text x="230.0" y="204" font-size="12" text-anchor="middle" class="sub">0.0</text>
-<line class="stroke-line" x1="446.7" y1="64" x2="446.7" y2="184" stroke="#e4e4e4"/>
-<text x="446.7" y="204" font-size="12" text-anchor="middle" class="sub">0.5</text>
-<line class="stroke-line" x1="663.3" y1="64" x2="663.3" y2="184" stroke="#e4e4e4"/>
-<text x="663.3" y="204" font-size="12" text-anchor="middle" class="sub">1.0</text>
-<line class="stroke-line" x1="880.0" y1="64" x2="880.0" y2="184" stroke="#e4e4e4"/>
-<text x="880.0" y="204" font-size="12" text-anchor="middle" class="sub">1.5</text>
-<text x="32" y="96" font-size="15" font-weight="700">Time 0.75×</text>
-<text x="32" y="114" font-size="12" class="sub">25% less time · 95%: 0.57–0.94</text>
-<path class="fill-s1" d="M230,87 H551.0 a4,4 0 0 1 4,4 V105 a4,4 0 0 1 -4,4 H230 Z" fill="#257de0"/>
-<path class="stroke-ink" d="M477.0,98 H637.3 M477.0,92 V104 M637.3,92 V104" stroke="#191919" stroke-width="1.5" fill="none"/>
-<text x="32" y="152" font-size="15" font-weight="700">Quota 1.27×</text>
-<text x="32" y="170" font-size="12" class="sub">27% more quota · 95%: 1.15–1.39</text>
-<path class="fill-s1" d="M230,143 H776.3 a4,4 0 0 1 4,4 V161 a4,4 0 0 1 -4,4 H230 Z" fill="#257de0"/>
-<path class="stroke-ink" d="M728.3,154 H832.3 M728.3,148 V160 M832.3,148 V160" stroke="#191919" stroke-width="1.5" fill="none"/>
-<line class="stroke-ink2" x1="663.3" y1="58" x2="663.3" y2="188" stroke="#666666" stroke-width="2" stroke-dasharray="5 4"/>
-<text x="669.3" y="66" font-size="12" class="sub">solo</text>
-<text x="32" y="236" font-size="12" class="sub">Same model, same request, same starting commit; checks passed 100% for both; blind judge 7.8 vs 7.4 correctness, 7.2 vs 7.4 quality.</text>
+<rect class="fill-bg stroke-line" width="920" height="336" rx="16" fill="#ffffff" stroke="#e4e4e4"/>
+
+<text x="32" y="38" font-size="17" font-weight="700">Empirical study: same-pool forks vs cross-subscription offloading (solo = 1.00×)</text>
+<text x="32" y="58" font-size="12" class="sub">Same coordinator model, same real-app tasks, isolated runs on one machine, blind Opus judge (100% checks pass)</text>
+
+<!-- Scale: 0.0 -> 2.0 mapped onto x = 280 .. 860 (290 px per 1.0x, so 1.0x = 570) -->
+<line class="stroke-line" x1="280" y1="84" x2="280" y2="278" stroke="#e4e4e4"/>
+<text x="280" y="298" font-size="12" text-anchor="middle" class="sub">0.0×</text>
+<line class="stroke-line" x1="425" y1="84" x2="425" y2="278" stroke="#e4e4e4"/>
+<text x="425" y="298" font-size="12" text-anchor="middle" class="sub">0.5×</text>
+<line class="stroke-line" x1="570" y1="84" x2="570" y2="278" stroke="#e4e4e4"/>
+<text x="570" y="298" font-size="12" text-anchor="middle" class="sub">1.0×</text>
+<line class="stroke-line" x1="715" y1="84" x2="715" y2="278" stroke="#e4e4e4"/>
+<text x="715" y="298" font-size="12" text-anchor="middle" class="sub">1.5×</text>
+<line class="stroke-line" x1="860" y1="84" x2="860" y2="278" stroke="#e4e4e4"/>
+<text x="860" y="298" font-size="12" text-anchor="middle" class="sub">2.0×</text>
+
+<!-- Solo reference line behind bars, label above -->
+<line class="stroke-ink2" x1="570" y1="78" x2="570" y2="282" stroke="#666666" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="578" y="84" font-size="12" font-weight="600" class="sub">solo (tuned) = 1.00×</text>
+
+<!-- Section 1: Same-pool forks (v2 on 2,100-line task) -->
+<text x="32" y="114" font-size="13" font-weight="700">Same-pool forks (v2, ~2,100 lines)</text>
+<text x="32" y="132" font-size="11" class="sub">88% turn-1 KV-cache miss on forks</text>
+<rect class="fill-s2" x="280" y="96" width="345" height="19" rx="4" fill="#d97736"/>
+<text x="617" y="110" font-size="11.5" text-anchor="end" class="inbar">1.19× time</text>
+<rect class="fill-s2" x="280" y="119" width="519" height="19" rx="4" fill="#c94a1a"/>
+<text x="791" y="133" font-size="11.5" text-anchor="end" class="inbar">1.79× Claude cost</text>
+
+<!-- Section 2: Cross-subscription v7 (2,100-line task) -->
+<text x="32" y="182" font-size="13" font-weight="700">Cross-pool v7 (2,100-line task)</text>
+<text x="32" y="200" font-size="11" class="sub">7/7 external pieces ok · +2 corr / +1 qual</text>
+<rect class="fill-s1" x="280" y="164" width="281" height="19" rx="4" fill="#257de0"/>
+<text x="553" y="178" font-size="11.5" text-anchor="end" class="inbar">0.97× time</text>
+<text x="580" y="178" font-size="11.5" class="sub">-3% wall time</text>
+<rect class="fill-ok" x="280" y="187" width="235" height="19" rx="4" fill="#1f883d"/>
+<text x="507" y="201" font-size="11.5" text-anchor="end" class="inbar">0.81× Claude cost</text>
+<text x="580" y="201" font-size="11.5" font-weight="600">-19% $ · -27% 5h quota</text>
+
+<!-- Section 3: Cross-subscription v7 (2-task pooled) -->
+<text x="32" y="250" font-size="13" font-weight="700">Cross-pool v7 (2-task pooled)</text>
+<text x="32" y="268" font-size="11" class="sub">10/10 external pieces ok · 7.5 vs 6.6 corr</text>
+<rect class="fill-s1" x="280" y="232" width="278" height="19" rx="4" fill="#257de0"/>
+<text x="550" y="246" font-size="11.5" text-anchor="end" class="inbar">0.96× time</text>
+<text x="580" y="246" font-size="11.5" class="sub">-4% wall time</text>
+<rect class="fill-ok" x="280" y="255" width="284" height="19" rx="4" fill="#1f883d"/>
+<text x="556" y="269" font-size="11.5" text-anchor="end" class="inbar">0.98× Claude cost</text>
+<text x="580" y="269" font-size="11.5" font-weight="600">-10% total $ · +0.9 corr</text>
+
+<text x="32" y="321" font-size="11" class="sub">Source: bench/results.jsonl (reproducible via python3 bench/bench.py report). Bars show ratio to solo; lower is faster / cheaper.</text>
 </svg>
